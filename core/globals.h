@@ -102,8 +102,11 @@ extern std::mutex g_IpMapMutex;
 // --- Thread-safe Config ---
 struct GlobalConfig {
     std::string NodeName = "Auto";
+    std::string ProxyType = "HTTP"; // "HTTP" | "Mixed" | "SOCKS5"
     std::string ProxyIP = "127.0.0.1";
     int ProxyPort = 2080;
+    std::string ProxyUser = "";
+    std::string ProxyPass = "";
     std::string DnsIP = "8.8.8.8";
     int DnsPort = 53;
     std::string DnsMode = "system";

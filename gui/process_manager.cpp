@@ -149,7 +149,10 @@ bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg
     std::ofstream f(iniPath.c_str());
     if (!f.is_open()) return false;
     f << "proxy=" << cfg.proxyIp << "\n";
+    f << "proxy_type=" << cfg.proxyType << "\n";
     f << "port=" << cfg.proxyPort << "\n";
+    f << "proxy_user=" << cfg.proxyUser << "\n";
+    f << "proxy_pass=" << cfg.proxyPass << "\n";
     f << "dns=" << cfg.dnsIp << "\n";
     f << "dns_port=" << cfg.dnsPort << "\n";
     f << "dns_mode=" << cfg.dnsMode << "\n";
@@ -162,7 +165,10 @@ bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg
 
 static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
     SetEnvironmentVariableA("GHOST_PROXY", cfg.proxyIp.c_str());
+    SetEnvironmentVariableA("GHOST_PROXY_TYPE", cfg.proxyType.c_str());
     SetEnvironmentVariableA("GHOST_PROXY_PORT", std::to_string(cfg.proxyPort).c_str());
+    SetEnvironmentVariableA("GHOST_PROXY_USER", cfg.proxyUser.c_str());
+    SetEnvironmentVariableA("GHOST_PROXY_PASS", cfg.proxyPass.c_str());
     SetEnvironmentVariableA("GHOST_DNS", cfg.dnsIp.c_str());
     SetEnvironmentVariableA("GHOST_DNS_PORT", std::to_string(cfg.dnsPort).c_str());
     SetEnvironmentVariableA("GHOST_DNS_MODE", cfg.dnsMode.c_str());
@@ -217,7 +223,10 @@ static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& 
     }
 
     envMap[L"GHOST_PROXY"] = Utf8ToWide(cfg.proxyIp);
+    envMap[L"GHOST_PROXY_TYPE"] = Utf8ToWide(cfg.proxyType);
     envMap[L"GHOST_PROXY_PORT"] = std::to_wstring(cfg.proxyPort);
+    envMap[L"GHOST_PROXY_USER"] = Utf8ToWide(cfg.proxyUser);
+    envMap[L"GHOST_PROXY_PASS"] = Utf8ToWide(cfg.proxyPass);
     envMap[L"GHOST_DNS"] = Utf8ToWide(cfg.dnsIp);
     envMap[L"GHOST_DNS_PORT"] = std::to_wstring(cfg.dnsPort);
     envMap[L"GHOST_DNS_MODE"] = Utf8ToWide(cfg.dnsMode);

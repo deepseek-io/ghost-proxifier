@@ -14,8 +14,11 @@ struct RunningProcessItem {
 };
 
 struct ProxyLaunchConfig {
+    std::string proxyType = "HTTP";
     std::string proxyIp;
     int proxyPort = 7897;
+    std::string proxyUser;
+    std::string proxyPass;
     std::string nodeName = "Auto";
     std::string dnsIp = "8.8.8.8";
     int dnsPort = 53;

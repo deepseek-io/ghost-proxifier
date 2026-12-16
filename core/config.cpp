@@ -47,8 +47,17 @@ void LoadConfigFromEnv() {
         if (GetEnvironmentVariableA("GHOST_PROXY", buf, sizeof(buf))) {
             g_Config.ProxyIP = buf; gotEnv = true;
         }
+        if (GetEnvironmentVariableA("GHOST_PROXY_TYPE", buf, sizeof(buf))) {
+            g_Config.ProxyType = buf;
+        }
         if (GetEnvironmentVariableA("GHOST_PROXY_PORT", buf, sizeof(buf))) {
             g_Config.ProxyPort = atoi(buf);
+        }
+        if (GetEnvironmentVariableA("GHOST_PROXY_USER", buf, sizeof(buf))) {
+            g_Config.ProxyUser = buf;
+        }
+        if (GetEnvironmentVariableA("GHOST_PROXY_PASS", buf, sizeof(buf))) {
+            g_Config.ProxyPass = buf;
         }
         if (GetEnvironmentVariableA("GHOST_DNS", buf, sizeof(buf))) {
             g_Config.DnsIP = buf;
@@ -89,7 +98,10 @@ void LoadConfigFromEnv() {
                 std::string key = line.substr(0, eq);
                 std::string val = line.substr(eq + 1);
                 if (key == "proxy")      g_Config.ProxyIP = val;
+                else if (key == "proxy_type") g_Config.ProxyType = val;
                 else if (key == "port")  g_Config.ProxyPort = atoi(val.c_str());
+                else if (key == "proxy_user") g_Config.ProxyUser = val;
+                else if (key == "proxy_pass") g_Config.ProxyPass = val;
                 else if (key == "dns")   g_Config.DnsIP = val;
                 else if (key == "dns_port") g_Config.DnsProxyPort = atoi(val.c_str());
                 else if (key == "dns_mode") g_Config.DnsMode = val;
@@ -106,8 +118,11 @@ void EnvInjectFromConfig() {
     std::lock_guard<std::mutex> lock(g_ConfigMutex);
     char buf[64];
     SetEnvironmentVariableA("GHOST_PROXY", g_Config.ProxyIP.c_str());
+    SetEnvironmentVariableA("GHOST_PROXY_TYPE", g_Config.ProxyType.c_str());
     snprintf(buf, sizeof(buf), "%d", g_Config.ProxyPort);
     SetEnvironmentVariableA("GHOST_PROXY_PORT", buf);
+    SetEnvironmentVariableA("GHOST_PROXY_USER", g_Config.ProxyUser.c_str());
+    SetEnvironmentVariableA("GHOST_PROXY_PASS", g_Config.ProxyPass.c_str());
     SetEnvironmentVariableA("GHOST_DNS", g_Config.DnsIP.c_str());
     snprintf(buf, sizeof(buf), "%d", g_Config.DnsProxyPort);
     SetEnvironmentVariableA("GHOST_DNS_PORT", buf);

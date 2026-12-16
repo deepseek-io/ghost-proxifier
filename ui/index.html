@@ -107,7 +107,10 @@
           <div class="workspace-left">
             <div class="section-header">
               <h2>已托管进程</h2>
-              <span class="muted small" id="targetsCountLabel">0 个应用 · 拖拽卡片可合并分组</span>
+              <div class="section-header-right">
+                <span class="muted small" id="targetsCountLabel">0 个应用 · 拖拽卡片可合并分组</span>
+                <button class="btn ghost small-btn" id="btnHomeImportOfficial" title="从本机 %LOCALAPPDATA%\GhostProxifier 一键导入上游代理节点与托管 exe">↓ 导入官方配置</button>
+              </div>
             </div>
             <div class="app-grid" id="targetsGrid"></div>
 
@@ -230,10 +233,11 @@
         <header class="page-header">
           <div>
             <h1>上游代理节点</h1>
-            <p class="subtitle">管理所有流量的最终出口，目前内核支持 HTTP CONNECT（兼容 Mixed 端口）</p>
+            <p class="subtitle">管理所有流量的最终出口，支持 SOCKS5 / HTTP（含认证）</p>
           </div>
           <div class="header-col-right">
             <div class="header-actions">
+              <button class="btn ghost" id="btnUpImportOfficial" title="从本机 %LOCALAPPDATA%\GhostProxifier 导入官方版代理节点与托管 exe">↓ 导入官方</button>
               <button class="btn ghost" id="btnTestAllUpstreams">⚡ 检测全部延迟</button>
               <button class="btn primary" id="btnAddUpstream">+ 添加节点</button>
             </div>
@@ -434,6 +438,15 @@
             </label>
           </div>
 
+          <div class="setting-group-title">配置迁移</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">一键导入官方版配置</div>
+              <div class="setting-desc">自动读取本机 %LOCALAPPDATA%\GhostProxifier 中的官方版代理服务器（含端口、协议、认证）与托管 exe 列表</div>
+            </div>
+            <button class="btn secondary" id="btnSettingsImportOfficial">一键导入</button>
+          </div>
+
           <div class="setting-group-title">日志与排障</div>
           <div class="setting-card">
             <div class="setting-info">
@@ -534,7 +547,10 @@
   <!-- Modal: 重命名应用或卡片组 -->
   <div class="modal-backdrop hidden" id="renameModalBackdrop">
     <div class="modal">
-      <h2 id="renameModalTitle">重命名应用</h2>
+      <div class="modal-head-row">
+        <h2 id="renameModalTitle">重命名应用</h2>
+        <button class="modal-close-x" data-close-modal="renameModalBackdrop" title="关闭">✕</button>
+      </div>
       <div class="modal-path" id="renameModalPath">-</div>
       <div class="form-field">
         <label>新显示名称</label>
@@ -565,7 +581,10 @@
   <!-- Modal: 配置目标程序 -->
   <div class="modal-backdrop hidden" id="targetModalBackdrop">
     <div class="modal">
-      <h2 id="targetModalTitle">配置新程序</h2>
+      <div class="modal-head-row">
+        <h2 id="targetModalTitle">配置新程序</h2>
+        <button class="modal-close-x" data-close-modal="targetModalBackdrop" title="关闭">✕</button>
+      </div>
       <div class="modal-path" id="targetModalPath">-</div>
 
       <div class="form-field">
@@ -610,7 +629,10 @@
   <!-- Modal: 编辑 DNS 服务器 -->
   <div class="modal-backdrop hidden" id="dnsModalBackdrop">
     <div class="modal">
-      <h2>编辑主解析服务器</h2>
+      <div class="modal-head-row">
+        <h2>编辑主解析服务器</h2>
+        <button class="modal-close-x" data-close-modal="dnsModalBackdrop" title="关闭">✕</button>
+      </div>
       <div class="modal-path">配置通过上游代理转发的远程 DNS IP 与端口</div>
       <div class="form-field">
         <label>DNS 服务器 IP</label>
@@ -699,26 +721,52 @@
 
   <!-- Modal: 添加/编辑上游节点 -->
   <div class="modal-backdrop hidden" id="upstreamModalBackdrop">
-    <div class="modal">
-      <h2 id="upModalTitle">添加上游节点</h2>
-      <div class="form-field">
-        <label>节点名称</label>
-        <input type="text" id="upNameInput" class="input full" placeholder="例如 Clash Verge Rev" />
+    <div class="modal modal-upstream">
+      <div class="modal-head-row">
+        <h2 id="upModalTitle">添加新节点</h2>
+        <button class="modal-close-x" id="btnUpCloseX" data-close-modal="upstreamModalBackdrop" title="关闭">✕</button>
       </div>
       <div class="form-field">
-        <label>协议类型</label>
-        <select id="upTypeSelect" class="input full">
-          <option value="Mixed">Mixed (HTTP CONNECT)</option>
-          <option value="HTTP">HTTP</option>
-        </select>
+        <label>节点名称</label>
+        <input type="text" id="upNameInput" class="input full" placeholder="例如：NekoBox" />
       </div>
       <div class="form-field">
         <label>代理地址 (IP:端口)</label>
         <input type="text" id="upAddrInput" class="input full" placeholder="127.0.0.1:7897" />
       </div>
-      <div class="modal-actions">
-        <button class="btn ghost" id="btnUpCancel">取消</button>
-        <button class="btn primary" id="btnUpSave">保存</button>
+      <div class="form-field">
+        <label>连接协议</label>
+        <select id="upTypeSelect" class="input full">
+          <option value="SOCKS5">SOCKS5</option>
+          <option value="Mixed">Mixed (HTTP CONNECT)</option>
+          <option value="HTTP">HTTP</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>认证用户名（可选）</label>
+        <input type="text" id="upUserInput" class="input full" placeholder="留空表示无认证" autocomplete="off" />
+      </div>
+      <div class="form-field">
+        <label>认证密码（可选）</label>
+        <input type="password" id="upPassInput" class="input full" placeholder="留空表示无认证" autocomplete="off" />
+      </div>
+      <p class="auth-hint">SOCKS5 用用户名/密码认证（RFC 1929）；HTTP 与 Mixed 用 Proxy-Authorization: Basic（RFC 7617，凭据仅经 Base64 编码、未加密，与上游的连接本身也是明文）。</p>
+      <div class="modal-switch-row">
+        <div class="modal-switch-info">
+          <div class="modal-switch-title">后台自动检测</div>
+          <div class="modal-switch-desc">打开后，这个节点会按设置里的检测间隔持续检测。关闭时只在你点「检测全部延迟」时测一次。当前使用的节点始终检测。</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="upAutoCheckSwitch" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="modal-actions modal-actions-split">
+        <button class="btn danger-ghost hidden" id="btnUpDelete">删除节点</button>
+        <div class="inline-form">
+          <button class="btn ghost" id="btnUpCancel">取消</button>
+          <button class="btn primary" id="btnUpSave">保存</button>
+        </div>
       </div>
     </div>
   </div>

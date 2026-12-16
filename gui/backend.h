@@ -12,14 +12,18 @@
 #include <atomic>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include "process_manager.h"
 
 using json = nlohmann::json;
 
 struct UpstreamNode {
     std::string id;
     std::string name;
-    std::string type = "HTTP";
+    std::string type = "Mixed";
     std::string addr;
+    std::string username;
+    std::string password;
+    bool autoCheck = false;
     bool active = false;
     bool builtin = false;
     int latencyMs = -1;     // -1 = untested, -2 = unreachable
@@ -121,8 +125,11 @@ private:
     json BuildProcessListJson(bool injectedOnly);
     json BuildTargetsJson();
 
-    std::string ResolveActiveUpstreamAddr(const std::string& preferredNodeId, std::string& outName) const;
-    int TestSingleUpstream(const std::string& addr, const std::string& checkUrl);
+    void BuildLaunchConfig(const std::string& preferredNodeId, const std::string& dnsMode, bool syncHandshake, const std::string& guid, ProxyLaunchConfig& outCfg) const;
+    UpstreamNode FindUpstreamSnapshot(const std::string& preferredNodeId) const;
+    int TestSingleUpstream(const UpstreamNode& node, const std::string& checkUrl);
+    void RunAutoChecksIfDue();
+    json ImportOfficialConfig(const std::string& customDirUtf8);
 
     mutable std::mutex m_mutex;
     DnsSettings m_dns;
@@ -140,6 +147,7 @@ private:
     uint64_t m_prevTotalUp = 0;
     uint64_t m_prevTotalDown = 0;
     DWORD m_lastSampleTick = 0;
+    ULONGLONG m_lastAutoCheckTick = 0;
 
     // Auto-tree tracking: map root target PID -> TargetApp config
     struct WatchedRoot {

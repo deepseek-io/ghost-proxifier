@@ -362,6 +362,27 @@
     `).join('');
   }
 
+  function renderNodeIconHtml(node) {
+    const name = String(node?.name || '').toLowerCase();
+    const type = String(node?.type || '').toUpperCase();
+    if (name.includes('verge')) {
+      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#efe9fe"/><path d="M9.5 11.5L12 7.5l3.5 3h1l3.5-3 2.5 4c1 1.5 1.5 3 1.5 5 0 4.5-3.6 7.5-8 7.5s-8-3-8-7.5c0-2 .5-3.5 1.5-5z" fill="#8b5cf6"/><circle cx="13" cy="16.5" r="1.3" fill="#fff"/><circle cx="19" cy="16.5" r="1.3" fill="#fff"/><path d="M14.8 19.2c.7.6 1.7.6 2.4 0" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+    }
+    if (name.includes('clash')) {
+      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#e6edf8"/><path d="M9.5 11.5L12 7.5l3.5 3h1l3.5-3 2.5 4c1 1.5 1.5 3 1.5 5 0 4.5-3.6 7.5-8 7.5s-8-3-8-7.5c0-2 .5-3.5 1.5-5z" fill="#1e293b"/><circle cx="13" cy="16.5" r="1.3" fill="#60a5fa"/><circle cx="19" cy="16.5" r="1.3" fill="#60a5fa"/><path d="M14.8 19.2c.7.6 1.7.6 2.4 0" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+    }
+    if (name.includes('v2ray')) {
+      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#e0f2fe"/><path d="M9 10l7 14 7-14h-3.4L16 17.5 12.4 10H9z" fill="#0284c7"/><circle cx="22.5" cy="9.5" r="2" fill="#38bdf8"/></svg>`;
+    }
+    if (name.includes('neko')) {
+      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#eef2ff"/><rect x="8.5" y="10" width="15" height="13" rx="4" fill="#4f46e5"/><path d="M10.5 10.5L12 7l3 3M21.5 10.5L20 7l-3 3" stroke="#4f46e5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="13.5" cy="16" r="1.2" fill="#fff"/><circle cx="18.5" cy="16" r="1.2" fill="#fff"/></svg>`;
+    }
+    if (type === 'SOCKS5') {
+      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#e8effd"/><path d="M16 7l7 3v5.5c0 4.4-3 8.1-7 9.5-4-1.4-7-5.1-7-9.5V10l7-3z" fill="#0f54c7" fill-opacity=".16" stroke="#0f54c7" stroke-width="1.8"/><path d="M13 16l2 2 4-4" stroke="#0f54c7" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#ecfdf5"/><circle cx="16" cy="16" r="7.5" stroke="#059669" stroke-width="1.8"/><path d="M8.5 16h15M16 8.5c2.2 2.1 3.3 4.6 3.3 7.5s-1.1 5.4-3.3 7.5c-2.2-2.1-3.3-4.6-3.3-7.5s1.1-5.4 3.3-7.5z" stroke="#059669" stroke-width="1.5"/></svg>`;
+  }
+
   function renderUpstreams() {
     if (!appState) return;
     const list = document.getElementById('upstreamList');
@@ -370,30 +391,40 @@
 
     list.innerHTML = upstreams.map(u => {
       if (u.lastCheck && u.lastCheck > latestCheck) latestCheck = u.lastCheck;
-      let statusBadge = '<span class="badge badge-gray">未检测</span>';
+      let statusLine = '<span class="upstream-status-line">未检测</span>';
       if (u.latencyMs >= 0) {
-        statusBadge = `<span class="badge badge-green">${u.latencyMs}ms · ● 可用</span>`;
+        statusLine = `<span class="upstream-status-line ok">${u.latencyMs}ms · <span class="status-dot"></span> 可用</span>`;
       } else if (u.latencyMs === -2) {
-        statusBadge = `<span class="badge badge-red">不可达</span>`;
+        statusLine = `<span class="upstream-status-line fail"><span class="status-dot"></span> 不可达</span>`;
       }
+      const hasAuth = !!(u.username && u.username.length > 0);
+      const authTag = hasAuth ? '<span class="upstream-mini-tag" title="已配置代理认证">认证</span>' : '';
+      const autoTag = (!u.active && u.autoCheck) ? '<span class="upstream-mini-tag" title="后台定时检测已开启">自动检测</span>' : '';
+      const primaryOpBtn = u.active
+        ? `<button class="btn-node-pill test" data-up-test="${escapeHtml(u.id)}">⚡ 测速</button>`
+        : `<button class="btn-node-pill select" data-up-select="${escapeHtml(u.id)}">✓ 选中</button>`;
+
       return `
         <div class="upstream-card ${u.active ? 'active' : ''}" data-up-id="${escapeHtml(u.id)}">
           <div class="upstream-left">
-            <div class="upstream-avatar">${escapeHtml((u.name || 'U').charAt(0).toUpperCase())}</div>
-            <div>
-              <div class="upstream-name">${escapeHtml(u.name)}</div>
+            <div class="upstream-avatar">${renderNodeIconHtml(u)}</div>
+            <div style="min-width:0;">
+              <div class="upstream-name-row">
+                <div class="upstream-name">${escapeHtml(u.name)}</div>
+                ${authTag}
+                ${autoTag}
+              </div>
               <div class="upstream-addr">${escapeHtml(u.type)} - ${escapeHtml(u.addr)}</div>
             </div>
           </div>
           <div class="upstream-right">
             <div class="upstream-meta-col">
-              ${u.active ? '<div class="badge badge-green" style="margin-bottom:4px;">当前使用</div><br/>' : ''}
-              ${statusBadge}
+              ${u.active ? '<div><span class="badge badge-green">当前使用</span></div>' : ''}
+              ${statusLine}
             </div>
             <div class="upstream-card-ops">
-              <button class="btn ghost small-btn" data-up-test="${escapeHtml(u.id)}">测速</button>
-              <button class="btn ghost small-btn" data-up-edit="${escapeHtml(u.id)}">编辑</button>
-              <button class="btn danger-ghost small-btn" data-up-rm="${escapeHtml(u.id)}">删除</button>
+              ${primaryOpBtn}
+              <button class="btn-node-pill edit" data-up-edit="${escapeHtml(u.id)}">⚙ 设置</button>
             </div>
           </div>
         </div>
@@ -883,10 +914,14 @@
   // ---- Upstream Modal ----
   function openUpstreamModal(existing = null) {
     editingUpstreamId = existing ? existing.id : null;
-    document.getElementById('upModalTitle').textContent = existing ? '编辑上游节点' : '添加上游节点';
+    document.getElementById('upModalTitle').textContent = existing ? '编辑节点配置' : '添加新节点';
     document.getElementById('upNameInput').value = existing ? existing.name : '';
-    document.getElementById('upTypeSelect').value = existing ? existing.type : 'Mixed';
-    document.getElementById('upAddrInput').value = existing ? existing.addr : '127.0.0.1:7897';
+    document.getElementById('upAddrInput').value = existing ? existing.addr : '';
+    document.getElementById('upTypeSelect').value = existing ? (existing.type || 'Mixed') : 'Mixed';
+    document.getElementById('upUserInput').value = existing ? (existing.username || '') : '';
+    document.getElementById('upPassInput').value = existing ? (existing.password || '') : '';
+    document.getElementById('upAutoCheckSwitch').checked = existing ? !!existing.autoCheck : false;
+    document.getElementById('btnUpDelete').classList.toggle('hidden', !existing);
     document.getElementById('upstreamModalBackdrop').classList.remove('hidden');
   }
 
@@ -1302,19 +1337,42 @@
   document.getElementById('btnTargetSaveOnly').addEventListener('click', () => saveTarget(false));
   document.getElementById('btnTargetSaveLaunch').addEventListener('click', () => saveTarget(true));
 
+  // Close modal via top-right X buttons
+  document.querySelectorAll('[data-close-modal]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = document.getElementById(btn.dataset.closeModal);
+      if (target) target.classList.add('hidden');
+    });
+  });
+
   // Upstream actions
   document.getElementById('btnAddUpstream').addEventListener('click', () => openUpstreamModal(null));
   document.getElementById('btnUpCancel').addEventListener('click', () => {
     document.getElementById('upstreamModalBackdrop').classList.add('hidden');
   });
+  document.getElementById('btnUpDelete').addEventListener('click', async () => {
+    if (!editingUpstreamId) return;
+    const res = await rpc('upstream/remove', { id: editingUpstreamId });
+    if (res.state) applyState(res.state);
+    if (res.ok) {
+      document.getElementById('upstreamModalBackdrop').classList.add('hidden');
+      showToast('已删除节点');
+    } else {
+      showToast(res.error || '删除失败', true);
+    }
+  });
   document.getElementById('btnUpSave').addEventListener('click', async () => {
     const name = document.getElementById('upNameInput').value.trim();
-    const type = document.getElementById('upTypeSelect').value;
     const addr = document.getElementById('upAddrInput').value.trim();
-    if (!name || !addr) { showToast('请填写节点名称和地址', true); return; }
+    const type = document.getElementById('upTypeSelect').value;
+    const username = document.getElementById('upUserInput').value.trim();
+    const password = document.getElementById('upPassInput').value;
+    const autoCheck = document.getElementById('upAutoCheckSwitch').checked;
+    if (!name || !addr) { showToast('请填写节点名称和代理地址', true); return; }
+    const payload = { name, type, addr, username, password, autoCheck };
     const res = editingUpstreamId
-      ? await rpc('upstream/update', { id: editingUpstreamId, name, type, addr })
-      : await rpc('upstream/add', { name, type, addr });
+      ? await rpc('upstream/update', { id: editingUpstreamId, ...payload })
+      : await rpc('upstream/add', payload);
     if (res.state) applyState(res.state);
     if (res.ok) {
       document.getElementById('upstreamModalBackdrop').classList.add('hidden');
@@ -1329,6 +1387,20 @@
     const res = await rpc('upstream/testAll');
     if (res.state) applyState(res.state);
     showToast('节点延迟检测完成');
+  }
+  async function importOfficialConfig() {
+    showToast('正在读取官方版配置...');
+    const res = await rpc('config/importOfficial', {});
+    if (res.state) applyState(res.state);
+    if (!res.ok) {
+      showToast(res.error || '导入官方版配置失败', true);
+      return;
+    }
+    const uAdd = res.upstreamAdded || 0;
+    const uUpd = res.upstreamUpdated || 0;
+    const tAdd = res.targetsAdded || 0;
+    const tUpd = res.targetsUpdated || 0;
+    showToast(`官方配置已导入：节点 +${uAdd}/更新 ${uUpd}，程序 +${tAdd}/更新 ${tUpd}`);
   }
   async function runDiagnosticsModal() {
     document.getElementById('diagModalBackdrop').classList.remove('hidden');
@@ -1360,11 +1432,21 @@
   });
   document.getElementById('btnDiagRerun').addEventListener('click', runDiagnosticsModal);
   document.getElementById('btnSettingsTestNow').addEventListener('click', testAllUpstreams);
+  document.getElementById('btnHomeImportOfficial').addEventListener('click', importOfficialConfig);
+  document.getElementById('btnUpImportOfficial').addEventListener('click', importOfficialConfig);
+  document.getElementById('btnSettingsImportOfficial').addEventListener('click', importOfficialConfig);
 
   document.getElementById('upstreamList').addEventListener('click', async e => {
+    const selectBtn = e.target.closest('[data-up-select]');
     const testBtn = e.target.closest('[data-up-test]');
     const editBtn = e.target.closest('[data-up-edit]');
-    const rmBtn = e.target.closest('[data-up-rm]');
+    if (selectBtn) {
+      e.stopPropagation();
+      const res = await rpc('upstream/use', { id: selectBtn.dataset.upSelect });
+      if (res.state) applyState(res.state);
+      showToast('已切换当前上游节点');
+      return;
+    }
     if (testBtn) {
       e.stopPropagation();
       showToast('正在测速...');
@@ -1378,15 +1460,12 @@
       if (u) openUpstreamModal(u);
       return;
     }
-    if (rmBtn) {
-      e.stopPropagation();
-      const res = await rpc('upstream/remove', { id: rmBtn.dataset.upRm });
-      if (res.state) applyState(res.state);
-      showToast('已删除节点');
-      return;
-    }
     const card = e.target.closest('[data-up-id]');
     if (card) {
+      const sel = window.getSelection ? window.getSelection().toString() : '';
+      if (sel) return;
+      const u = (appState?.upstreams || []).find(x => x.id === card.dataset.upId);
+      if (u && u.active) return;
       const res = await rpc('upstream/use', { id: card.dataset.upId });
       if (res.state) applyState(res.state);
       showToast('已切换当前上游节点');

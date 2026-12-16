@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +15,7 @@
 #include "process_manager.h"
 
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "shell32.lib")
 
 static std::string CurrentTimeHMS() {
     std::time_t now = std::time(nullptr);
@@ -65,11 +67,19 @@ bool Backend::MinimizeToTray() const {
 void Backend::EnsureDefaultConfig() {
     if (m_upstreams.empty()) {
         m_upstreams = {
-            {"clash", "Clash Verge Rev", "Mixed", "127.0.0.1:7897", true, true, -1, ""},
-            {"v2rayn", "v2rayN", "Mixed", "127.0.0.1:10807", false, true, -1, ""},
-            {"nekobox", "NekoBox", "Mixed", "127.0.0.1:2080", false, true, -1, ""},
-            {"clashwin", "Clash for Windows", "Mixed", "127.0.0.1:7890", false, true, -1, ""},
+            {"clash", "Clash Verge Rev", "Mixed", "127.0.0.1:7897", "", "", false, true, true, -1, ""},
+            {"v2rayn", "v2rayN", "Mixed", "127.0.0.1:10807", "", "", false, false, true, -1, ""},
+            {"nekobox", "NekoBox", "SOCKS5", "127.0.0.1:2080", "", "", false, false, true, -1, ""},
+            {"clashwin", "Clash for Windows", "Mixed", "127.0.0.1:7890", "", "", false, false, true, -1, ""},
         };
+    } else {
+        bool anyActive = false;
+        for (const auto& u : m_upstreams) {
+            if (u.active) { anyActive = true; break; }
+        }
+        if (!anyActive) {
+            m_upstreams.front().active = true;
+        }
     }
 }
 
@@ -100,8 +110,11 @@ void Backend::LoadConfig() {
             UpstreamNode node;
             node.id = u.value("id", GenerateShortId("node"));
             node.name = u.value("name", node.id);
-            node.type = u.value("type", "HTTP");
+            node.type = u.value("type", "Mixed");
             node.addr = u.value("addr", "127.0.0.1:7897");
+            node.username = u.value("username", "");
+            node.password = u.value("password", "");
+            node.autoCheck = u.value("autoCheck", false);
             node.active = u.value("active", false);
             node.builtin = u.value("builtin", false);
             m_upstreams.push_back(std::move(node));
@@ -177,6 +190,9 @@ void Backend::SaveConfig() {
                 {"name", u.name},
                 {"type", u.type},
                 {"addr", u.addr},
+                {"username", u.username},
+                {"password", u.password},
+                {"autoCheck", u.autoCheck},
                 {"active", u.active},
                 {"builtin", u.builtin}
             });
@@ -460,6 +476,7 @@ void Backend::TelemetryLoop() {
         if (now - lastTickNotify >= 1000) {
             lastTickNotify = now;
             SampleThroughput();
+            RunAutoChecksIfDue();
             std::function<void(const std::string&, const json&)> cb;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -521,24 +538,8 @@ void Backend::WatcherLoop() {
             }
 
             if (!toInject.empty()) {
-                std::string nodeName;
-                std::string addr = ResolveActiveUpstreamAddr(item.second.nodeId, nodeName);
                 ProxyLaunchConfig lcfg;
-                size_t colon = addr.rfind(':');
-                if (colon != std::string::npos) {
-                    lcfg.proxyIp = addr.substr(0, colon);
-                    lcfg.proxyPort = atoi(addr.substr(colon + 1).c_str());
-                }
-                lcfg.nodeName = nodeName;
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    lcfg.dnsIp = m_dns.server;
-                    lcfg.dnsPort = m_dns.port;
-                    lcfg.logPort = m_logPort;
-                }
-                lcfg.dnsMode = item.second.dnsMode;
-                lcfg.syncHandshake = item.second.syncHandshake;
-                lcfg.guid = item.second.id;
+                BuildLaunchConfig(item.second.nodeId, item.second.dnsMode, item.second.syncHandshake, item.second.id, lcfg);
 
                 for (DWORD cpid : toInject) {
                     if (!IsPidInjected(cpid)) {
@@ -553,35 +554,194 @@ void Backend::WatcherLoop() {
     }
 }
 
-std::string Backend::ResolveActiveUpstreamAddr(const std::string& preferredNodeId, std::string& outName) const {
+static std::string Base64EncodeAscii(const std::string& in) {
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < in.size(); i += 3) {
+        unsigned int b = ((unsigned char)in[i]) << 16;
+        if (i + 1 < in.size()) b |= ((unsigned char)in[i + 1]) << 8;
+        if (i + 2 < in.size()) b |= ((unsigned char)in[i + 2]);
+        out.push_back(kTbl[(b >> 18) & 0x3F]);
+        out.push_back(kTbl[(b >> 12) & 0x3F]);
+        out.push_back((i + 1 < in.size()) ? kTbl[(b >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < in.size()) ? kTbl[b & 0x3F] : '=');
+    }
+    return out;
+}
+
+static bool RecvExactBlocking(SOCKET s, char* buf, int len) {
+    int got = 0;
+    while (got < len) {
+        int n = recv(s, buf + got, len - got, 0);
+        if (n <= 0) return false;
+        got += n;
+    }
+    return true;
+}
+
+static bool Socks5TunnelHandshake(
+    SOCKET s,
+    const std::string& targetHost,
+    int targetPort,
+    const std::string& user,
+    const std::string& pass,
+    std::string& outErr) {
+    bool hasAuth = (!user.empty() || !pass.empty());
+    char greet[4];
+    int greetLen = 0;
+    if (hasAuth) {
+        greet[0] = 0x05; greet[1] = 0x02; greet[2] = 0x00; greet[3] = 0x02;
+        greetLen = 4;
+    } else {
+        greet[0] = 0x05; greet[1] = 0x01; greet[2] = 0x00;
+        greetLen = 3;
+    }
+    if (send(s, greet, greetLen, 0) != greetLen) {
+        outErr = "发送 SOCKS5 握手失败";
+        return false;
+    }
+
+    unsigned char choice[2] = {};
+    if (!RecvExactBlocking(s, (char*)choice, 2) || choice[0] != 0x05) {
+        outErr = "无效的 SOCKS5 握手响应";
+        return false;
+    }
+    if (choice[1] == 0x02) {
+        if (!hasAuth || user.size() > 255 || pass.size() > 255) {
+            outErr = "SOCKS5 需要有效的用户名与密码";
+            return false;
+        }
+        std::vector<char> authReq;
+        authReq.push_back(0x01);
+        authReq.push_back((char)(unsigned char)user.size());
+        authReq.insert(authReq.end(), user.begin(), user.end());
+        authReq.push_back((char)(unsigned char)pass.size());
+        authReq.insert(authReq.end(), pass.begin(), pass.end());
+        if (send(s, authReq.data(), (int)authReq.size(), 0) != (int)authReq.size()) {
+            outErr = "发送 SOCKS5 认证失败";
+            return false;
+        }
+        unsigned char authResp[2] = {};
+        if (!RecvExactBlocking(s, (char*)authResp, 2) || authResp[1] != 0x00) {
+            outErr = "SOCKS5 用户名或密码认证失败";
+            return false;
+        }
+    } else if (choice[1] != 0x00) {
+        outErr = "SOCKS5 代理不支持当前认证方式";
+        return false;
+    }
+
+    std::vector<char> req;
+    req.push_back(0x05);
+    req.push_back(0x01);
+    req.push_back(0x00);
+
+    struct in_addr a4 = {};
+    struct in6_addr a6 = {};
+    if (inet_pton(AF_INET, targetHost.c_str(), &a4) == 1) {
+        req.push_back(0x01);
+        const char* p4 = (const char*)&a4;
+        req.insert(req.end(), p4, p4 + 4);
+    } else if (inet_pton(AF_INET6, targetHost.c_str(), &a6) == 1) {
+        req.push_back(0x04);
+        const char* p6 = (const char*)&a6;
+        req.insert(req.end(), p6, p6 + 16);
+    } else {
+        if (targetHost.empty() || targetHost.size() > 255) {
+            outErr = "目标域名长度无效";
+            return false;
+        }
+        req.push_back(0x03);
+        req.push_back((char)(unsigned char)targetHost.size());
+        req.insert(req.end(), targetHost.begin(), targetHost.end());
+    }
+    unsigned short netPort = htons((unsigned short)targetPort);
+    const char* pp = (const char*)&netPort;
+    req.push_back(pp[0]);
+    req.push_back(pp[1]);
+
+    if (send(s, req.data(), (int)req.size(), 0) != (int)req.size()) {
+        outErr = "发送 SOCKS5 CONNECT 失败";
+        return false;
+    }
+
+    unsigned char hdr[4] = {};
+    if (!RecvExactBlocking(s, (char*)hdr, 4) || hdr[0] != 0x05) {
+        outErr = "无效的 SOCKS5 CONNECT 响应";
+        return false;
+    }
+    int drainLen = 0;
+    if (hdr[3] == 0x01) drainLen = 6;
+    else if (hdr[3] == 0x04) drainLen = 18;
+    else if (hdr[3] == 0x03) {
+        unsigned char dlen = 0;
+        if (!RecvExactBlocking(s, (char*)&dlen, 1)) return false;
+        drainLen = (int)dlen + 2;
+    } else {
+        outErr = "未知的 SOCKS5 地址类型";
+        return false;
+    }
+    if (drainLen > 0) {
+        std::vector<char> trash(drainLen);
+        if (!RecvExactBlocking(s, trash.data(), drainLen)) return false;
+    }
+    if (hdr[1] != 0x00) {
+        outErr = "SOCKS5 CONNECT 被拒绝 (REP=" + std::to_string((unsigned)hdr[1]) + ")";
+        return false;
+    }
+    return true;
+}
+
+UpstreamNode Backend::FindUpstreamSnapshot(const std::string& preferredNodeId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!preferredNodeId.empty()) {
         for (const auto& u : m_upstreams) {
-            if (u.id == preferredNodeId) {
-                outName = u.name;
-                return u.addr;
-            }
+            if (u.id == preferredNodeId) return u;
         }
     }
     for (const auto& u : m_upstreams) {
-        if (u.active) {
-            outName = u.name;
-            return u.addr;
-        }
+        if (u.active) return u;
     }
-    if (!m_upstreams.empty()) {
-        outName = m_upstreams.front().name;
-        return m_upstreams.front().addr;
-    }
-    outName = "Direct";
-    return "127.0.0.1:7897";
+    if (!m_upstreams.empty()) return m_upstreams.front();
+    UpstreamNode fallback;
+    fallback.name = "Direct";
+    fallback.addr = "127.0.0.1:7897";
+    return fallback;
 }
 
-int Backend::TestSingleUpstream(const std::string& addr, const std::string& checkUrl) {
-    size_t colon = addr.rfind(':');
+void Backend::BuildLaunchConfig(
+    const std::string& preferredNodeId,
+    const std::string& dnsMode,
+    bool syncHandshake,
+    const std::string& guid,
+    ProxyLaunchConfig& outCfg) const {
+    UpstreamNode node = FindUpstreamSnapshot(preferredNodeId);
+    size_t colon = node.addr.rfind(':');
+    if (colon != std::string::npos) {
+        outCfg.proxyIp = node.addr.substr(0, colon);
+        outCfg.proxyPort = atoi(node.addr.substr(colon + 1).c_str());
+    }
+    outCfg.proxyType = node.type;
+    outCfg.proxyUser = node.username;
+    outCfg.proxyPass = node.password;
+    outCfg.nodeName = node.name;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        outCfg.dnsIp = m_dns.server;
+        outCfg.dnsPort = m_dns.port;
+        outCfg.logPort = m_logPort;
+        outCfg.dnsMode = dnsMode.empty() ? (m_dns.enabled ? "dot" : "system") : dnsMode;
+    }
+    outCfg.syncHandshake = syncHandshake;
+    outCfg.guid = guid;
+}
+
+int Backend::TestSingleUpstream(const UpstreamNode& node, const std::string& checkUrl) {
+    size_t colon = node.addr.rfind(':');
     if (colon == std::string::npos) return -2;
-    std::string ip = addr.substr(0, colon);
-    int port = atoi(addr.substr(colon + 1).c_str());
+    std::string ip = node.addr.substr(0, colon);
+    int port = atoi(node.addr.substr(colon + 1).c_str());
     if (ip.empty() || port <= 0) return -2;
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -618,19 +778,41 @@ int Backend::TestSingleUpstream(const std::string& addr, const std::string& chec
         return -2;
     }
 
-    // If an HTTP check URL is configured, measure HTTP proxy RTT
     if (checkUrl.rfind("http://", 0) == 0) {
-        std::string rest = checkUrl.substr(7);
-        size_t slash = rest.find('/');
-        std::string host = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-        std::string req = "GET " + checkUrl + " HTTP/1.1\r\nHost: " + host + "\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n";
-
-        // Switch back to blocking with 2.5s timeout for request/response
         u_long blk = 0;
         ioctlsocket(s, FIONBIO, &blk);
         DWORD timeoutMs = 2500;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+
+        std::string rest = checkUrl.substr(7);
+        size_t slash = rest.find('/');
+        std::string hostPort = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+        std::string path = (slash == std::string::npos) ? "/" : rest.substr(slash);
+
+        std::string host = hostPort;
+        int targetPort = 80;
+        size_t hpColon = hostPort.rfind(':');
+        if (hpColon != std::string::npos) {
+            host = hostPort.substr(0, hpColon);
+            targetPort = atoi(hostPort.substr(hpColon + 1).c_str());
+        }
+
+        std::string req;
+        if (_stricmp(node.type.c_str(), "SOCKS5") == 0) {
+            std::string serr;
+            if (!Socks5TunnelHandshake(s, host, targetPort, node.username, node.password, serr)) {
+                closesocket(s);
+                return -2;
+            }
+            req = "GET " + path + " HTTP/1.1\r\nHost: " + hostPort + "\r\nConnection: close\r\n\r\n";
+        } else {
+            std::string authHdr;
+            if (!node.username.empty() || !node.password.empty()) {
+                authHdr = "Proxy-Authorization: Basic " + Base64EncodeAscii(node.username + ":" + node.password) + "\r\n";
+            }
+            req = "GET " + checkUrl + " HTTP/1.1\r\nHost: " + hostPort + "\r\n" + authHdr + "Proxy-Connection: close\r\nConnection: close\r\n\r\n";
+        }
 
         if (send(s, req.c_str(), (int)req.size(), 0) > 0) {
             char rbuf[256];
@@ -645,6 +827,50 @@ int Backend::TestSingleUpstream(const std::string& addr, const std::string& chec
 
     closesocket(s);
     return (int)(GetTickCount64() - t0);
+}
+
+void Backend::RunAutoChecksIfDue() {
+    static std::atomic<bool> s_checking{ false };
+    if (s_checking.load()) return;
+
+    int intervalSec = 0;
+    std::string checkUrl;
+    std::vector<UpstreamNode> targets;
+    ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        intervalSec = m_settings.checkIntervalSec;
+        if (intervalSec <= 0) return;
+        if (m_lastAutoCheckTick != 0 && (now - m_lastAutoCheckTick) < (ULONGLONG)intervalSec * 1000ULL) {
+            return;
+        }
+        m_lastAutoCheckTick = now;
+        checkUrl = m_settings.checkUrl;
+        for (const auto& u : m_upstreams) {
+            if (u.active || u.autoCheck) {
+                targets.push_back(u);
+            }
+        }
+    }
+    if (targets.empty()) return;
+
+    s_checking.store(true);
+    std::thread([this, targets, checkUrl]() {
+        for (const auto& node : targets) {
+            if (!m_running) break;
+            int lat = TestSingleUpstream(node, checkUrl);
+            std::string ts = CurrentTimeHMS();
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& u : m_upstreams) {
+                if (u.id == node.id) {
+                    u.latencyMs = lat;
+                    u.lastCheck = ts;
+                    break;
+                }
+            }
+        }
+        s_checking.store(false);
+    }).detach();
 }
 
 json Backend::BuildTargetsJson() {
@@ -802,6 +1028,9 @@ json Backend::BuildDashboardState() {
             {"name", u.name},
             {"type", u.type},
             {"addr", u.addr},
+            {"username", u.username},
+            {"password", u.password},
+            {"autoCheck", u.autoCheck},
             {"active", u.active},
             {"builtin", u.builtin},
             {"latencyMs", u.latencyMs},
@@ -1323,8 +1552,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         });
 
         // Resolve active upstream & DNS settings
-        std::string nodeName;
-        std::string addr = ResolveActiveUpstreamAddr("", nodeName);
+        UpstreamNode activeNode = FindUpstreamSnapshot("");
         std::string checkUrl;
         std::string dnsServer;
         int dnsPort = 53;
@@ -1338,24 +1566,24 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
 
         // 2. Upstream TCP connect check
-        int tcpLat = TestSingleUpstream(addr, "");
+        int tcpLat = TestSingleUpstream(activeNode, "");
         checks.push_back({
-            {"name", "上游代理 TCP 端口连通 (" + nodeName + ")"},
+            {"name", "上游代理 TCP 端口连通 (" + activeNode.name + ")"},
             {"ok", tcpLat >= 0},
             {"ms", tcpLat >= 0 ? tcpLat : 0},
-            {"detail", tcpLat >= 0 ? ("已连接 " + addr) : ("无法连接 " + addr + "，请确认代理客户端已启动")}
+            {"detail", tcpLat >= 0 ? ("已连接 " + activeNode.addr) : ("无法连接 " + activeNode.addr + "，请确认代理客户端已启动")}
         });
 
-        // 3. Upstream HTTP proxy check
-        int httpLat = (tcpLat >= 0) ? TestSingleUpstream(addr, checkUrl) : -2;
+        // 3. Upstream HTTP/SOCKS5 proxy check
+        int httpLat = (tcpLat >= 0) ? TestSingleUpstream(activeNode, checkUrl) : -2;
         checks.push_back({
-            {"name", "上游 HTTP 代理转发测试"},
+            {"name", "上游 " + activeNode.type + " 代理转发测试"},
             {"ok", httpLat >= 0},
             {"ms", httpLat >= 0 ? httpLat : 0},
-            {"detail", httpLat >= 0 ? ("通过 " + addr + " 请求检测地址成功") : ("经由 " + addr + " 请求检测地址超时或无响应")}
+            {"detail", httpLat >= 0 ? ("通过 " + activeNode.addr + " 请求检测地址成功") : ("经由 " + activeNode.addr + " 请求检测地址超时或认证/握手失败")}
         });
 
-        // 4. Proxy DNS-over-TCP tunnel check (HTTP CONNECT to dnsServer:dnsPort)
+        // 4. Proxy DNS-over-TCP tunnel check (HTTP CONNECT or SOCKS5 CONNECT to dnsServer:dnsPort)
         bool dnsOk = false;
         int dnsMs = 0;
         std::string dnsDetail;
@@ -1365,9 +1593,9 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         } else if (tcpLat < 0) {
             dnsDetail = "上游代理未连通，跳过 DNS 隧道测试";
         } else {
-            size_t colon = addr.rfind(':');
-            std::string ip = (colon != std::string::npos) ? addr.substr(0, colon) : "";
-            int port = (colon != std::string::npos) ? atoi(addr.substr(colon + 1).c_str()) : 0;
+            size_t colon = activeNode.addr.rfind(':');
+            std::string ip = (colon != std::string::npos) ? activeNode.addr.substr(0, colon) : "";
+            int port = (colon != std::string::npos) ? atoi(activeNode.addr.substr(colon + 1).c_str()) : 0;
             SOCKET ds = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (ds != INVALID_SOCKET) {
                 DWORD timeoutMs = 3000;
@@ -1379,15 +1607,28 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                 ULONGLONG t0 = GetTickCount64();
                 if (inet_pton(AF_INET, ip.c_str(), &sa.sin_addr) == 1 &&
                     connect(ds, (sockaddr*)&sa, sizeof(sa)) == 0) {
-                    std::string connectReq = "CONNECT " + dnsServer + ":" + std::to_string(dnsPort) +
-                        " HTTP/1.1\r\nHost: " + dnsServer + ":" + std::to_string(dnsPort) + "\r\n\r\n";
-                    send(ds, connectReq.c_str(), (int)connectReq.size(), 0);
-                    char hbuf[512] = {};
-                    int hn = recv(ds, hbuf, sizeof(hbuf) - 1, 0);
-                    if (hn > 0 && std::string(hbuf, hn).find(" 200 ") != std::string::npos) {
-                        // Send minimal TCP DNS A query for www.google.com
+                    bool tunnelReady = false;
+                    if (_stricmp(activeNode.type.c_str(), "SOCKS5") == 0) {
+                        std::string serr;
+                        tunnelReady = Socks5TunnelHandshake(ds, dnsServer, dnsPort, activeNode.username, activeNode.password, serr);
+                        if (!tunnelReady) dnsDetail = serr;
+                    } else {
+                        std::string authHdr;
+                        if (!activeNode.username.empty() || !activeNode.password.empty()) {
+                            authHdr = "Proxy-Authorization: Basic " + Base64EncodeAscii(activeNode.username + ":" + activeNode.password) + "\r\n";
+                        }
+                        std::string connectReq = "CONNECT " + dnsServer + ":" + std::to_string(dnsPort) +
+                            " HTTP/1.1\r\nHost: " + dnsServer + ":" + std::to_string(dnsPort) + "\r\n" + authHdr + "\r\n";
+                        send(ds, connectReq.c_str(), (int)connectReq.size(), 0);
+                        char hbuf[512] = {};
+                        int hn = recv(ds, hbuf, sizeof(hbuf) - 1, 0);
+                        tunnelReady = (hn > 0 && std::string(hbuf, hn).find(" 200 ") != std::string::npos);
+                        if (!tunnelReady) dnsDetail = "上游代理拒绝 CONNECT " + dnsServer + ":" + std::to_string(dnsPort);
+                    }
+
+                    if (tunnelReady) {
                         const unsigned char dnsPkt[] = {
-                            0x00, 0x20, // TCP length = 32
+                            0x00, 0x20,
                             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                             0x03, 'w', 'w', 'w',
                             0x06, 'g', 'o', 'o', 'g', 'l', 'e',
@@ -1401,13 +1642,11 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                         if (rn >= 14) {
                             int ansCount = (rbuf[8] << 8) | rbuf[9];
                             dnsOk = true;
-                            dnsDetail = "通过 " + dnsServer + ":" + std::to_string(dnsPort) +
-                                " 隧道解析成功（返回 " + std::to_string(ansCount) + " 条记录）";
+                            dnsDetail = "通过 " + activeNode.type + " 隧道解析 " + dnsServer + ":" + std::to_string(dnsPort) +
+                                " 成功（返回 " + std::to_string(ansCount) + " 条记录）";
                         } else {
-                            dnsDetail = "CONNECT 已建连，但远程 DNS 无响应";
+                            dnsDetail = "代理隧道已建立，但远程 DNS 无响应";
                         }
-                    } else {
-                        dnsDetail = "上游代理拒绝 CONNECT " + dnsServer + ":" + std::to_string(dnsPort);
                     }
                 } else {
                     dnsDetail = "连接上游代理失败";
@@ -1437,24 +1676,8 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
-        std::string nodeName;
-        std::string addr = ResolveActiveUpstreamAddr(app.nodeId, nodeName);
         ProxyLaunchConfig lcfg;
-        size_t colon = addr.rfind(':');
-        if (colon != std::string::npos) {
-            lcfg.proxyIp = addr.substr(0, colon);
-            lcfg.proxyPort = atoi(addr.substr(colon + 1).c_str());
-        }
-        lcfg.nodeName = nodeName;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            lcfg.dnsIp = m_dns.server;
-            lcfg.dnsPort = m_dns.port;
-            lcfg.logPort = m_logPort;
-        }
-        lcfg.dnsMode = app.dnsMode;
-        lcfg.syncHandshake = app.syncHandshake;
-        lcfg.guid = app.id;
+        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.id, lcfg);
 
         DWORD pid = 0;
         std::string err;
@@ -1471,7 +1694,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
             m_watchedRoots.push_back(std::move(wr));
         }
 
-        AppendLogLine("[Launch] Started & injected " + app.name + " (PID " + std::to_string(pid) + ") via " + nodeName);
+        AppendLogLine("[Launch] Started & injected " + app.name + " (PID " + std::to_string(pid) + ") via " + lcfg.nodeName);
         return { {"ok", true}, {"pid", pid}, {"state", BuildDashboardState()} };
     }
 
@@ -1487,24 +1710,8 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
-        std::string nodeName;
-        std::string addr = ResolveActiveUpstreamAddr(app.nodeId, nodeName);
         ProxyLaunchConfig lcfg;
-        size_t colon = addr.rfind(':');
-        if (colon != std::string::npos) {
-            lcfg.proxyIp = addr.substr(0, colon);
-            lcfg.proxyPort = atoi(addr.substr(colon + 1).c_str());
-        }
-        lcfg.nodeName = nodeName;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            lcfg.dnsIp = m_dns.server;
-            lcfg.dnsPort = m_dns.port;
-            lcfg.logPort = m_logPort;
-        }
-        lcfg.dnsMode = app.dnsMode;
-        lcfg.syncHandshake = app.syncHandshake;
-        lcfg.guid = app.id;
+        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.id, lcfg);
 
         std::string targetLower = ToLowerAscii(app.path);
         std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(app.path))));
@@ -1558,22 +1765,8 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         bool tree = params.value("tree", false);
         if (pid == 0) return { {"ok", false}, {"error", "Invalid PID"} };
 
-        std::string nodeName;
-        std::string addr = ResolveActiveUpstreamAddr("", nodeName);
         ProxyLaunchConfig lcfg;
-        size_t colon = addr.rfind(':');
-        if (colon != std::string::npos) {
-            lcfg.proxyIp = addr.substr(0, colon);
-            lcfg.proxyPort = atoi(addr.substr(colon + 1).c_str());
-        }
-        lcfg.nodeName = nodeName;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            lcfg.dnsIp = m_dns.server;
-            lcfg.dnsPort = m_dns.port;
-            lcfg.dnsMode = m_dns.enabled ? "dot" : "system";
-            lcfg.logPort = m_logPort;
-        }
+        BuildLaunchConfig("", "", false, "", lcfg);
 
         std::vector<DWORD> pids = { pid };
         if (tree) {
@@ -1609,22 +1802,8 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
 
     if (method == "processes/openTerminal") {
         bool usePs = params.value("powershell", false);
-        std::string nodeName;
-        std::string addr = ResolveActiveUpstreamAddr("", nodeName);
         ProxyLaunchConfig lcfg;
-        size_t colon = addr.rfind(':');
-        if (colon != std::string::npos) {
-            lcfg.proxyIp = addr.substr(0, colon);
-            lcfg.proxyPort = atoi(addr.substr(colon + 1).c_str());
-        }
-        lcfg.nodeName = nodeName;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            lcfg.dnsIp = m_dns.server;
-            lcfg.dnsPort = m_dns.port;
-            lcfg.dnsMode = m_dns.enabled ? "dot" : "system";
-            lcfg.logPort = m_logPort;
-        }
+        BuildLaunchConfig("", "", false, "", lcfg);
         DWORD pid = 0;
         std::string err;
         bool ok = LaunchProxyTerminal(usePs, lcfg, pid, err);
@@ -1641,7 +1820,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
     if (method == "upstream/add") {
         std::string name = params.value("name", "");
         std::string addr = params.value("addr", "");
-        std::string type = params.value("type", "HTTP");
+        std::string type = params.value("type", "Mixed");
         if (name.empty() || addr.empty()) {
             return { {"ok", false}, {"error", "Name and address are required"} };
         }
@@ -1650,6 +1829,9 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         node.name = name;
         node.addr = addr;
         node.type = type;
+        node.username = params.value("username", "");
+        node.password = params.value("password", "");
+        node.autoCheck = params.value("autoCheck", false);
         node.active = params.value("active", false);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -1672,6 +1854,9 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                     if (params.contains("name")) u.name = params.value("name", u.name);
                     if (params.contains("addr")) u.addr = params.value("addr", u.addr);
                     if (params.contains("type")) u.type = params.value("type", u.type);
+                    if (params.contains("username")) u.username = params.value("username", u.username);
+                    if (params.contains("password")) u.password = params.value("password", u.password);
+                    if (params.contains("autoCheck")) u.autoCheck = params.value("autoCheck", u.autoCheck);
                     found = true;
                     break;
                 }
@@ -1723,24 +1908,24 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
 
     if (method == "upstream/test" || method == "upstream/testAll") {
         std::string targetId = params.value("id", "");
-        std::vector<std::pair<std::string, std::string>> toTest;
+        std::vector<UpstreamNode> toTest;
         std::string checkUrl;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             checkUrl = m_settings.checkUrl;
             for (const auto& u : m_upstreams) {
                 if (method == "upstream/testAll" || u.id == targetId) {
-                    toTest.emplace_back(u.id, u.addr);
+                    toTest.push_back(u);
                 }
             }
         }
 
-        for (const auto& item : toTest) {
-            int lat = TestSingleUpstream(item.second, checkUrl);
+        for (const auto& node : toTest) {
+            int lat = TestSingleUpstream(node, checkUrl);
             std::string ts = CurrentTimeHMS();
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto& u : m_upstreams) {
-                if (u.id == item.first) {
+                if (u.id == node.id) {
                     u.latencyMs = lat;
                     u.lastCheck = ts;
                     break;
@@ -1790,5 +1975,279 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         return { {"ok", true}, {"state", BuildDashboardState()} };
     }
 
+    if (method == "config/importOfficial") {
+        std::string customDir = params.value("dir", "");
+        return ImportOfficialConfig(customDir);
+    }
+
     return { {"ok", false}, {"error", "Unknown RPC method: " + method} };
+}
+
+namespace {
+bool FileExistsW(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool ReadUtf8JsonFile(const std::wstring& path, json& outJson) {
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
+    std::string raw;
+    char buf[4096];
+    while (true) {
+        size_t n = fread(buf, 1, sizeof(buf), fp);
+        if (n > 0) raw.append(buf, n);
+        if (n < sizeof(buf)) break;
+    }
+    fclose(fp);
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+        raw.erase(0, 3);
+    }
+    if (raw.empty()) return false;
+    try {
+        outJson = json::parse(raw);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string NormalizeProxyType(const std::string& raw) {
+    if (_stricmp(raw.c_str(), "socks5") == 0) return "SOCKS5";
+    if (_stricmp(raw.c_str(), "http") == 0) return "HTTP";
+    return "Mixed";
+}
+} // namespace
+
+json Backend::ImportOfficialConfig(const std::string& customDirUtf8) {
+    std::vector<std::wstring> candidates;
+    if (!customDirUtf8.empty()) {
+        std::wstring w = Utf8ToWide(customDirUtf8);
+        if (!w.empty() && w.back() != L'\\' && w.back() != L'/') w.push_back(L'\\');
+        candidates.push_back(std::move(w));
+    }
+
+    wchar_t folderBuf[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, folderBuf))) {
+        std::wstring p = std::wstring(folderBuf) + L"\\GhostProxifier\\";
+        candidates.push_back(std::move(p));
+    }
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, SHGFP_TYPE_CURRENT, folderBuf))) {
+        std::wstring p = std::wstring(folderBuf) + L"\\GhostProxifier\\";
+        candidates.push_back(std::move(p));
+    }
+
+    std::wstring foundDir;
+    bool hasCfg = false;
+    bool hasTargets = false;
+    for (const auto& dir : candidates) {
+        bool c = FileExistsW(dir + L"config.json");
+        bool t = FileExistsW(dir + L"targets.json");
+        if (c || t) {
+            foundDir = dir;
+            hasCfg = c;
+            hasTargets = t;
+            break;
+        }
+    }
+
+    if (foundDir.empty()) {
+        return { {"ok", false}, {"error", "未在本机 %LOCALAPPDATA%\\GhostProxifier 中找到官方版 config.json 或 targets.json"} };
+    }
+
+    json offCfg = json::object();
+    json offTargets = json::array();
+    if (hasCfg && !ReadUtf8JsonFile(foundDir + L"config.json", offCfg)) {
+        hasCfg = false;
+    }
+    if (hasTargets && !ReadUtf8JsonFile(foundDir + L"targets.json", offTargets)) {
+        hasTargets = false;
+    }
+    if (!hasCfg && !hasTargets) {
+        return { {"ok", false}, {"error", "找到官方版配置目录，但 config.json / targets.json 解析失败"} };
+    }
+
+    int upstreamAdded = 0;
+    int upstreamUpdated = 0;
+    int targetsAdded = 0;
+    int targetsUpdated = 0;
+    int targetsSkipped = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::map<std::string, std::string> officialToLocalNodeId;
+        std::string officialActiveId;
+
+        if (offCfg.contains("upstream") && offCfg["upstream"].is_array()) {
+            for (const auto& u : offCfg["upstream"]) {
+                if (!u.is_object()) continue;
+                std::string offId = u.value("id", "");
+                std::string name = u.value("name", "");
+                std::string addr = u.value("addr", "");
+                if (addr.empty()) continue;
+
+                std::string normType = NormalizeProxyType(u.value("type", "Mixed"));
+                std::string user = u.contains("user") ? u.value("user", "") : u.value("username", "");
+                std::string pass = u.contains("pass") ? u.value("pass", "") : u.value("password", "");
+                bool autoCheck = u.contains("autoProbe") ? u.value("autoProbe", false) : u.value("autoCheck", false);
+                bool isActive = u.value("active", false);
+                bool builtin = u.value("builtin", false);
+
+                int matchIdx = -1;
+                if (!offId.empty()) {
+                    for (size_t i = 0; i < m_upstreams.size(); ++i) {
+                        if (m_upstreams[i].id == offId) { matchIdx = (int)i; break; }
+                    }
+                }
+                if (matchIdx < 0) {
+                    std::string addrLow = ToLowerAscii(addr);
+                    for (size_t i = 0; i < m_upstreams.size(); ++i) {
+                        if (ToLowerAscii(m_upstreams[i].addr) == addrLow &&
+                            _stricmp(m_upstreams[i].type.c_str(), normType.c_str()) == 0) {
+                            matchIdx = (int)i;
+                            break;
+                        }
+                    }
+                }
+
+                if (matchIdx >= 0) {
+                    auto& existing = m_upstreams[matchIdx];
+                    bool endpointChanged = (existing.addr != addr || existing.type != normType ||
+                        existing.username != user || existing.password != pass);
+                    if (!name.empty()) existing.name = name;
+                    existing.type = normType;
+                    existing.addr = addr;
+                    existing.username = user;
+                    existing.password = pass;
+                    existing.autoCheck = autoCheck;
+                    existing.builtin = existing.builtin || builtin;
+                    if (endpointChanged) {
+                        existing.latencyMs = -1;
+                        existing.lastCheck.clear();
+                    }
+                    if (!offId.empty()) officialToLocalNodeId[offId] = existing.id;
+                    if (isActive) officialActiveId = existing.id;
+                    upstreamUpdated++;
+                } else {
+                    UpstreamNode node;
+                    bool idTaken = false;
+                    if (!offId.empty()) {
+                        for (const auto& existing : m_upstreams) {
+                            if (existing.id == offId) { idTaken = true; break; }
+                        }
+                    }
+                    node.id = (!offId.empty() && !idTaken) ? offId : GenerateShortId("node");
+                    node.name = !name.empty() ? name : node.id;
+                    node.type = normType;
+                    node.addr = addr;
+                    node.username = user;
+                    node.password = pass;
+                    node.autoCheck = autoCheck;
+                    node.active = false;
+                    node.builtin = builtin;
+                    if (!offId.empty()) officialToLocalNodeId[offId] = node.id;
+                    if (isActive) officialActiveId = node.id;
+                    m_upstreams.push_back(std::move(node));
+                    upstreamAdded++;
+                }
+            }
+
+            if (!officialActiveId.empty()) {
+                for (auto& u : m_upstreams) {
+                    u.active = (u.id == officialActiveId);
+                }
+            }
+            EnsureDefaultConfig();
+        }
+
+        if (offTargets.is_array()) {
+            std::set<std::string> validNodeIds;
+            for (const auto& u : m_upstreams) validNodeIds.insert(u.id);
+
+            std::set<std::string> usedTargetIds;
+            std::map<std::string, size_t> existingTargetByKey;
+            for (size_t i = 0; i < m_targets.size(); ++i) {
+                usedTargetIds.insert(m_targets[i].id);
+                existingTargetByKey[ToLowerAscii(m_targets[i].path) + "|" + ToLowerAscii(m_targets[i].args)] = i;
+            }
+
+            for (const auto& t : offTargets) {
+                if (!t.is_object()) continue;
+                std::string path = t.value("path", "");
+                if (path.empty()) {
+                    targetsSkipped++;
+                    continue;
+                }
+                std::string args = t.value("args", "");
+                std::string alias = t.value("alias", "");
+                if (alias.empty()) alias = t.value("name", "");
+                std::string offNodeId = t.value("nodeId", "");
+                std::string mappedNodeId;
+                if (!offNodeId.empty()) {
+                    auto it = officialToLocalNodeId.find(offNodeId);
+                    if (it != officialToLocalNodeId.end()) {
+                        mappedNodeId = it->second;
+                    } else if (validNodeIds.count(offNodeId)) {
+                        mappedNodeId = offNodeId;
+                    }
+                }
+                std::string dnsMode = t.value("dnsMode", "dot");
+                if (dnsMode != "system") dnsMode = "dot";
+                bool syncHandshake = t.contains("sync") ? t.value("sync", false) : t.value("syncHandshake", false);
+                bool autoTree = t.contains("smart") ? t.value("smart", true) : t.value("autoTree", true);
+
+                std::string derivedName = alias;
+                if (derivedName.empty()) {
+                    derivedName = WideToUtf8(GetFileNameFromPath(Utf8ToWide(path)));
+                }
+
+                std::string key = ToLowerAscii(path) + "|" + ToLowerAscii(args);
+                auto kit = existingTargetByKey.find(key);
+                if (kit != existingTargetByKey.end()) {
+                    auto& existing = m_targets[kit->second];
+                    if (!alias.empty()) existing.name = alias;
+                    existing.nodeId = mappedNodeId;
+                    existing.dnsMode = dnsMode;
+                    existing.syncHandshake = syncHandshake;
+                    existing.autoTree = autoTree;
+                    targetsUpdated++;
+                } else {
+                    TargetApp app;
+                    std::string guid = t.value("guid", "");
+                    if (!guid.empty() && usedTargetIds.find(guid) == usedTargetIds.end()) {
+                        app.id = guid;
+                    } else {
+                        app.id = GenerateShortId("app");
+                    }
+                    usedTargetIds.insert(app.id);
+                    app.name = derivedName;
+                    app.path = path;
+                    app.args = args;
+                    app.nodeId = mappedNodeId;
+                    app.dnsMode = dnsMode;
+                    app.syncHandshake = syncHandshake;
+                    app.autoTree = autoTree;
+                    existingTargetByKey[key] = m_targets.size();
+                    m_targets.push_back(std::move(app));
+                    targetsAdded++;
+                }
+            }
+        }
+    }
+
+    SaveConfig();
+    AppendLogLine("[Import] Imported official config from " + WideToUtf8(foundDir) +
+        " (nodes +" + std::to_string(upstreamAdded) + "/~" + std::to_string(upstreamUpdated) +
+        ", targets +" + std::to_string(targetsAdded) + "/~" + std::to_string(targetsUpdated) + ")");
+
+    return {
+        {"ok", true},
+        {"sourceDir", WideToUtf8(foundDir)},
+        {"upstreamAdded", upstreamAdded},
+        {"upstreamUpdated", upstreamUpdated},
+        {"targetsAdded", targetsAdded},
+        {"targetsUpdated", targetsUpdated},
+        {"targetsSkipped", targetsSkipped},
+        {"state", BuildDashboardState()}
+    };
 }
