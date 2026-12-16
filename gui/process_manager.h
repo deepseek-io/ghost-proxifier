@@ -1,0 +1,75 @@
+#pragma once
+
+#include <windows.h>
+#include <string>
+#include <vector>
+
+struct RunningProcessItem {
+    DWORD pid = 0;
+    DWORD parentPid = 0;
+    std::wstring name;
+    std::wstring fullPath;
+    bool is64Bit = true;
+    bool injected = false;
+};
+
+struct ProxyLaunchConfig {
+    std::string proxyIp;
+    int proxyPort = 7897;
+    std::string nodeName = "Auto";
+    std::string dnsIp = "8.8.8.8";
+    int dnsPort = 53;
+    std::string dnsMode = "dot";
+    bool syncHandshake = false;
+    int logPort = 0;
+    int statsPort = 45002;
+    std::string guid;
+};
+
+struct ResolvedShortcut {
+    bool ok = false;
+    std::wstring targetPath;
+    std::wstring args;
+    std::wstring workDir;
+};
+
+std::wstring Utf8ToWide(const std::string& s);
+std::string WideToUtf8(const std::wstring& w);
+std::wstring GetExeDirectory();
+std::wstring GetFileNameFromPath(const std::wstring& path);
+
+std::vector<RunningProcessItem> EnumerateProcessesDetailed();
+std::vector<DWORD> CollectProcessTree(DWORD rootPid);
+
+bool IsPid64Bit(DWORD pid);
+bool IsPidInjected(DWORD pid);
+bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg);
+
+// Inject into an already-running process (cross-arch safe via ghost_launcher)
+bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError);
+
+// Launch a new target suspended with per-target GHOST_* environment, inject, and resume
+bool LaunchProcessSuspendedAndInject(
+    const std::wstring& exePath,
+    const std::wstring& args,
+    const ProxyLaunchConfig& cfg,
+    DWORD& outPid,
+    std::string& outError);
+
+// Launch cmd.exe or powershell.exe with proxy DLL injected
+bool LaunchProxyTerminal(bool usePowerShell, const ProxyLaunchConfig& cfg, DWORD& outPid, std::string& outError);
+
+// Unload ghost_core* DLL from PID
+bool EjectProcessByPid(DWORD pid, std::string& outError);
+
+// Terminate process
+bool TerminateProcessByPid(DWORD pid, std::string& outError);
+
+// Resolve .lnk shortcut target & args via COM IShellLinkW
+ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath);
+
+// Show standard Windows file open dialog for .exe / .lnk
+std::wstring ShowOpenTargetFileDialog(HWND owner);
+
+// Extract executable icon as "data:image/png;base64,..." (cached in memory)
+std::string ExtractIconDataUri(const std::wstring& exePath);

@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ghost Proxifier</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">GHOST</div>
+        <div class="brand-sub">PROXIFIER ENGINE</div>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" data-page="processes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+          <span>进程管理</span>
+        </button>
+        <button class="nav-item" data-page="dns">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/></svg>
+          <span>DNS 安全</span>
+        </button>
+        <button class="nav-item" data-page="upstream">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2"/></svg>
+          <span>上游节点</span>
+        </button>
+        <button class="nav-item" data-page="traffic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-6"/></svg>
+          <span>流量统计</span>
+        </button>
+        <button class="nav-item" data-page="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.82-.33 1.7 1.7 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.51 1.7 1.7 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .33-1.82 1.7 1.7 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.51-1 1.7 1.7 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.82.33H9a1.7 1.7 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-status-row">
+          <span class="muted">上游状态</span>
+          <span class="status-badge" id="sidebarStatusBadge">
+            <span class="dot dot-green"></span>
+            <span id="sidebarStatusText">就绪</span>
+          </span>
+        </div>
+        <div class="sidebar-node-info" id="sidebarNodeInfo">127.0.0.1:7897</div>
+        <div class="sidebar-version" id="sidebarVersion">开源 GUI · v1.0.0</div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main-area" id="mainArea">
+      <!-- Page 1: 进程管理 -->
+      <section class="page active" id="page-processes">
+        <header class="page-header">
+          <div>
+            <h1>活动进程</h1>
+            <p class="subtitle">只有被注入的进程才会通过代理隧道；支持直接拖拽 .exe 或 .lnk 到窗口</p>
+          </div>
+          <div class="top-pill" id="topProxyPill">
+            <span class="dot dot-green" id="topPillDot"></span>
+            <span id="topPillStatus">代理已配置</span>
+            <span class="pill-sep">|</span>
+            <span id="topPillNode" class="pill-node">-</span>
+            <button class="pill-btn" data-goto="upstream">去设置</button>
+          </div>
+        </header>
+
+        <div class="quick-actions">
+          <button class="action-card" id="btnPickFile">
+            <div class="action-icon indigo">+</div>
+            <div class="action-title">手动选择</div>
+            <div class="action-desc">选择快捷方式或 .exe 添加</div>
+          </button>
+          <button class="action-card" id="btnTaskManager">
+            <div class="action-icon blue">≡</div>
+            <div class="action-title">任务管理器</div>
+            <div class="action-desc">从运行中进程选择并注入</div>
+          </button>
+          <button class="action-card" id="btnOpenCmd">
+            <div class="action-icon purple">&gt;_</div>
+            <div class="action-title">CMD 终端</div>
+            <div class="action-desc">打开已注入的命令提示符</div>
+          </button>
+          <button class="action-card" id="btnOpenPs">
+            <div class="action-icon teal">PS</div>
+            <div class="action-title">PowerShell 终端</div>
+            <div class="action-desc">打开已注入的 PowerShell</div>
+          </button>
+        </div>
+
+        <div class="workspace-split">
+          <div class="workspace-left">
+            <div class="section-header">
+              <h2>已托管应用</h2>
+              <span class="muted small" id="targetsCountLabel">0 个应用</span>
+            </div>
+            <div class="app-grid" id="targetsGrid"></div>
+
+            <div class="section-header" style="margin-top: 22px;">
+              <h2>当前活跃注入进程</h2>
+              <span class="muted small" id="activeProcsCountLabel">0 个进程</span>
+            </div>
+            <div class="active-procs-list" id="activeProcsList"></div>
+          </div>
+
+          <aside class="detail-panel" id="detailPanel">
+            <div class="detail-empty" id="detailEmpty">
+              <div class="detail-empty-icon">◈</div>
+              <div class="detail-empty-title">选择一个应用卡片</div>
+              <div class="detail-empty-desc">查看该应用的配置、运行中 PID 及一键启动/注入控制</div>
+            </div>
+            <div class="detail-content hidden" id="detailContent">
+              <div class="detail-head">
+                <div class="detail-app-icon" id="detailIcon"></div>
+                <div class="detail-meta">
+                  <div class="detail-title" id="detailName">-</div>
+                  <div class="detail-path" id="detailPath">-</div>
+                </div>
+              </div>
+              <div class="detail-kv">
+                <div class="kv-row"><span>上游节点</span><strong id="detailNode">跟随全局</strong></div>
+                <div class="kv-row"><span>DNS 模式</span><strong id="detailDns">DoT (安全防漏)</strong></div>
+                <div class="kv-row"><span>同步握手</span><strong id="detailSync">关闭 (Async)</strong></div>
+                <div class="kv-row"><span>子进程追踪</span><strong id="detailTree">自动追踪</strong></div>
+              </div>
+              <div class="detail-instances">
+                <div class="detail-sub">活动实例 (<span id="detailInstCount">0</span>)</div>
+                <div id="detailInstList" class="inst-list"></div>
+              </div>
+              <div class="detail-actions">
+                <button class="btn primary" id="btnDetailLaunch">启动并代理</button>
+                <button class="btn secondary" id="btnDetailInjectRunning">注入已运行实例</button>
+                <div class="btn-row">
+                  <button class="btn ghost" id="btnDetailEdit">编辑配置</button>
+                  <button class="btn danger-ghost" id="btnDetailStop">终止进程</button>
+                  <button class="btn danger-ghost" id="btnDetailRemove">移除</button>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Page 2: DNS 安全 -->
+      <section class="page" id="page-dns">
+        <header class="page-header">
+          <div>
+            <h1>DNS 安全</h1>
+            <p class="subtitle">代理隧道远程解析与 DoH 直连拦截，防止本地 DNS 污染和泄漏</p>
+          </div>
+          <button class="btn ghost" id="btnClearDnsLogs">清空解析记录</button>
+        </header>
+
+        <div class="settings-stack">
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">代理 DNS 隧道解析 (DoT / TCP-over-Proxy)</div>
+              <div class="setting-desc">开启后，被注入进程的域名查询经由上游代理转发，不走本机明文 UDP 53</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="dnsEnabledSwitch" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">上游 DNS 服务器</div>
+              <div class="setting-desc">通过代理访问的远程 DNS IP（如 8.8.8.8、1.1.1.1），端口默认 53</div>
+            </div>
+            <div class="inline-form">
+              <input type="text" id="dnsServerInput" class="input" placeholder="8.8.8.8" style="width: 170px;" />
+              <input type="number" id="dnsPortInput" class="input" placeholder="53" style="width: 82px;" />
+              <button class="btn primary" id="btnSaveDns">保存</button>
+            </div>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">内置已知 DoH 端点拦截</div>
+              <div class="setting-desc">内核自动识别并阻断直连 8.8.8.8 / 8.8.4.4 / 1.1.1.1 / 1.0.0.1 的 DoH 请求，迫使应用回退至代理 DNS</div>
+            </div>
+            <span class="badge badge-green">内核已内置启用</span>
+          </div>
+        </div>
+
+        <div class="card table-card" style="margin-top: 18px;">
+          <div class="card-title-row">
+            <h3>最近 DNS 解析记录</h3>
+            <span class="muted small" id="dnsLogCount">0 条</span>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width: 90px;">时间</th>
+                <th style="width: 110px;">来源</th>
+                <th>域名</th>
+                <th>解析 IP</th>
+              </tr>
+            </thead>
+            <tbody id="dnsLogsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Page 3: 上游节点 -->
+      <section class="page" id="page-upstream">
+        <header class="page-header">
+          <div>
+            <h1>上游代理节点</h1>
+            <p class="subtitle">管理所有代理出口，目前开源版内核支持 HTTP CONNECT 代理协议（兼容 Mixed 端口）</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn ghost" id="btnTestAllUpstreams">⚡ 检测全部延迟</button>
+            <button class="btn primary" id="btnAddUpstream">+ 添加节点</button>
+          </div>
+        </header>
+
+        <div class="upstream-layout">
+          <div class="upstream-list" id="upstreamList"></div>
+
+          <aside class="status-sidebar">
+            <div class="status-box">
+              <div class="status-box-title">节点状态</div>
+              <div class="status-metric-row">
+                <span class="muted">当前活动节点</span>
+                <strong id="upPanelName">-</strong>
+              </div>
+              <div class="status-metric-row">
+                <span class="muted">可用性</span>
+                <strong id="upPanelAvail" class="text-green">待检测</strong>
+              </div>
+              <div class="avail-bar"><div class="avail-fill" id="upPanelBar" style="width: 0%;"></div></div>
+              <div class="status-metric-row">
+                <span class="muted">最近检测延迟</span>
+                <strong id="upPanelLatency">-</strong>
+              </div>
+              <p class="status-hint" id="upPanelHint">
+                检测逻辑：按「设置 → 网络检测」里的检测地址经该节点发起 HTTP 请求并统计耗时。
+              </p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Page 4: 流量统计 -->
+      <section class="page" id="page-traffic">
+        <header class="page-header">
+          <div>
+            <h1>流量与性能统计</h1>
+            <p class="subtitle">实时监控隧道流量、各进程网络占用与内核诊断日志</p>
+          </div>
+          <button class="btn ghost" id="btnClearLogs">清空日志</button>
+        </header>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">总下载</div>
+            <div class="kpi-value text-green" id="kpiTotalDown">0 B</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">总上传</div>
+            <div class="kpi-value text-indigo" id="kpiTotalUp">0 B</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">活动连接数</div>
+            <div class="kpi-value" id="kpiTotalConns">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">平均握手延迟</div>
+            <div class="kpi-value" id="kpiAvgLat">-</div>
+          </div>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-title-row">
+            <h3>实时吞吐量（过去 60 秒）</h3>
+            <span class="muted small">当前峰值: <strong id="chartPeakLabel">0 B/s</strong></span>
+          </div>
+          <div class="chart-wrap">
+            <svg id="throughputChart" viewBox="0 0 720 170" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+
+        <div class="card table-card" style="margin-top: 16px;">
+          <div class="card-title-row">
+            <h3>流量排行（当前已注入进程）</h3>
+            <span class="muted small" id="trafficProcCount">0 个进程</span>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>进程</th>
+                <th>PID / 架构</th>
+                <th>下载</th>
+                <th>上传</th>
+                <th>连接数</th>
+                <th>节点</th>
+              </tr>
+            </thead>
+            <tbody id="trafficRankingBody"></tbody>
+          </table>
+        </div>
+
+        <div class="card log-card" style="margin-top: 16px;">
+          <div class="card-title-row">
+            <h3>实时内核日志</h3>
+            <div class="inline-form">
+              <select id="logFilterTag" class="input small-input">
+                <option value="">全部标签</option>
+                <option value="Proxy">Proxy</option>
+                <option value="DNS">DNS</option>
+                <option value="Init">Init</option>
+                <option value="FAIL">错误/失败</option>
+              </select>
+              <input type="text" id="logFilterText" class="input small-input" placeholder="过滤关键词..." />
+            </div>
+          </div>
+          <div class="log-box" id="liveLogBox"></div>
+        </div>
+      </section>
+
+      <!-- Page 5: 设置 -->
+      <section class="page" id="page-settings">
+        <header class="page-header">
+          <div>
+            <h1>设置</h1>
+            <p class="subtitle">调整全局行为与网络检测配置，保存后写入 config.json</p>
+          </div>
+        </header>
+
+        <div class="settings-stack">
+          <div class="setting-group-title">泄漏防护</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">严格 DNS 模式</div>
+              <div class="setting-desc">开启后默认以 DoT 代理隧道解析域名，改动对此后新启动或新注入的目标生效</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setStrictDns" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-group-title">网络检测</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">检测地址</div>
+              <div class="setting-desc">只支持 http://，测试节点延迟时经由对应上游节点发起请求</div>
+            </div>
+            <div class="inline-form">
+              <input type="text" id="setCheckUrl" class="input" style="width: 280px;" />
+              <button class="btn primary" id="btnSaveCheckUrl">保存</button>
+              <button class="btn ghost" id="btnResetCheckUrl">恢复默认</button>
+            </div>
+          </div>
+
+          <div class="setting-group-title">界面与窗口</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">关闭窗口时最小化到系统托盘</div>
+              <div class="setting-desc">开启后点击右上角关闭按钮将隐藏到右下角托盘图标，保持子进程监控不断线</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setMinimizeTray" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">日志记录等级</div>
+              <div class="setting-desc">平时建议 info，排查代理握手问题时可切至 debug</div>
+            </div>
+            <select id="setLogLevel" class="input" style="width: 140px;">
+              <option value="info">info</option>
+              <option value="debug">debug</option>
+            </select>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: 配置目标程序 -->
+  <div class="modal-backdrop hidden" id="targetModalBackdrop">
+    <div class="modal">
+      <h2 id="targetModalTitle">配置新程序</h2>
+      <div class="modal-path" id="targetModalPath">-</div>
+
+      <div class="form-field">
+        <label>应用显示名称</label>
+        <input type="text" id="targetNameInput" class="input full" />
+      </div>
+      <div class="form-field">
+        <label>启动参数（可选）</label>
+        <input type="text" id="targetArgsInput" class="input full" placeholder="例如 --proxy-bypass-list=..." />
+      </div>
+      <div class="form-field">
+        <label>上游节点 (Upstream Node)</label>
+        <select id="targetNodeSelect" class="input full"></select>
+      </div>
+      <div class="form-field">
+        <label>DNS 拦截与代理</label>
+        <select id="targetDnsSelect" class="input full">
+          <option value="dot">DoT (安全防漏)</option>
+          <option value="system">系统 DNS (直连)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>同步握手 (Synchronous Handshake)</label>
+        <select id="targetSyncSelect" class="input full">
+          <option value="0">关闭 (Async，推荐)</option>
+          <option value="1">开启 (Sync)</option>
+        </select>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="targetTreeCheck" checked />
+        <span>自动追踪并注入后续派生的子进程（适合浏览器、IDE 等多进程应用）</span>
+      </label>
+
+      <div class="modal-actions">
+        <button class="btn ghost" id="btnTargetCancel">取消</button>
+        <button class="btn secondary" id="btnTargetSaveOnly">仅保存</button>
+        <button class="btn primary" id="btnTargetSaveLaunch">开始代理</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: 任务管理器进程选择 -->
+  <div class="modal-backdrop hidden" id="taskModalBackdrop">
+    <div class="modal modal-wide">
+      <div class="modal-head-row">
+        <h2>任务管理器 - 选择运行中进程</h2>
+        <button class="btn ghost small-btn" id="btnTaskClose">关闭</button>
+      </div>
+      <div class="task-toolbar">
+        <input type="text" id="taskSearchInput" class="input" style="flex: 1;" placeholder="搜索进程名或 PID..." />
+        <label class="checkbox-row" style="margin: 0;">
+          <input type="checkbox" id="taskInjectedOnly" />
+          <span>只看已注入</span>
+        </label>
+        <button class="btn ghost" id="btnTaskRefresh">刷新</button>
+      </div>
+      <div class="task-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width: 80px;">PID</th>
+              <th>进程名称</th>
+              <th style="width: 65px;">架构</th>
+              <th style="width: 85px;">状态</th>
+              <th style="width: 240px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="taskTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: 添加/编辑上游节点 -->
+  <div class="modal-backdrop hidden" id="upstreamModalBackdrop">
+    <div class="modal">
+      <h2 id="upModalTitle">添加上游节点</h2>
+      <div class="form-field">
+        <label>节点名称</label>
+        <input type="text" id="upNameInput" class="input full" placeholder="例如 Clash Verge Rev" />
+      </div>
+      <div class="form-field">
+        <label>协议类型</label>
+        <select id="upTypeSelect" class="input full">
+          <option value="Mixed">Mixed (HTTP CONNECT)</option>
+          <option value="HTTP">HTTP</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>代理地址 (IP:端口)</label>
+        <input type="text" id="upAddrInput" class="input full" placeholder="127.0.0.1:7897" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn ghost" id="btnUpCancel">取消</button>
+        <button class="btn primary" id="btnUpSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

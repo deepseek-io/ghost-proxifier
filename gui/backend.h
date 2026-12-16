@@ -1,0 +1,156 @@
+#pragma once
+
+#include <windows.h>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+#include <atomic>
+#include <functional>
+#include <nlohmann/json.hpp>
+
+using json = nlohmann::json;
+
+struct UpstreamNode {
+    std::string id;
+    std::string name;
+    std::string type = "HTTP";
+    std::string addr;
+    bool active = false;
+    bool builtin = false;
+    int latencyMs = -1;     // -1 = untested, -2 = unreachable
+    std::string lastCheck;  // HH:MM:SS
+};
+
+struct TargetApp {
+    std::string id;
+    std::string name;
+    std::string path;       // UTF-8 full exe path
+    std::string args;       // optional CLI args
+    std::string nodeId;     // empty = follow global active upstream
+    std::string dnsMode = "dot"; // "dot" | "system"
+    bool syncHandshake = false;
+    bool autoTree = true;
+};
+
+struct DnsSettings {
+    bool enabled = true;        // true = dot (proxy tunnel), false = system
+    std::string server = "8.8.8.8";
+    int port = 53;
+    bool blockDoh = true;       // built-in core behavior (informational / strict)
+};
+
+struct AppSettings {
+    std::string checkUrl = "http://www.google.com/generate_204";
+    int checkIntervalSec = 60;
+    std::string logLevel = "info";
+    bool minimizeToTray = true;
+    bool strictDns = true;
+};
+
+struct ProcessLiveStats {
+    std::string guid;
+    DWORD pid = 0;
+    DWORD ppid = 0;
+    uint64_t up = 0;
+    uint64_t down = 0;
+    int latency = -1;
+    int conns = 0;
+    std::string node = "Direct";
+    std::string dns = "System";
+    DWORD lastUpdateTick = 0;
+};
+
+struct LogEntry {
+    uint64_t seq = 0;
+    std::string time;
+    std::string tag;
+    std::string text;
+};
+
+struct DnsRecordEntry {
+    std::string time;
+    std::string domain;
+    std::string ips;
+    std::string kind; // "Proxy" | "Cache" | "Query"
+};
+
+struct ThroughputPoint {
+    std::string label;
+    uint64_t upBytesPerSec = 0;
+    uint64_t downBytesPerSec = 0;
+};
+
+class Backend {
+public:
+    Backend();
+    ~Backend();
+
+    void Start();
+    void Stop();
+
+    void SetNotifyCallback(std::function<void(const std::string& eventName, const json& data)> cb);
+    json HandleRpc(const std::string& method, const json& params);
+
+    bool MinimizeToTray() const;
+    json ResolveDroppedPaths(const std::vector<std::wstring>& paths);
+
+private:
+    void LoadConfig();
+    void SaveConfig();
+    void EnsureDefaultConfig();
+
+    void TelemetryLoop();
+    void WatcherLoop();
+    void HandleUdpPacket(const char* buf, int len);
+    void ParseStatsPacket(const std::string& msg);
+    void AppendLogLine(const std::string& line);
+    void SampleThroughput();
+
+    json BuildDashboardState();
+    json BuildProcessListJson(bool injectedOnly);
+    json BuildTargetsJson();
+
+    std::string ResolveActiveUpstreamAddr(const std::string& preferredNodeId, std::string& outName) const;
+    int TestSingleUpstream(const std::string& addr, const std::string& checkUrl);
+
+    mutable std::mutex m_mutex;
+    DnsSettings m_dns;
+    std::vector<UpstreamNode> m_upstreams;
+    std::vector<TargetApp> m_targets;
+    AppSettings m_settings;
+
+    std::map<DWORD, ProcessLiveStats> m_liveStats;
+    std::deque<LogEntry> m_logs;
+    std::deque<DnsRecordEntry> m_dnsLogs;
+    std::deque<ThroughputPoint> m_throughput;
+    uint64_t m_logSeq = 0;
+    uint64_t m_prevTotalUp = 0;
+    uint64_t m_prevTotalDown = 0;
+    DWORD m_lastSampleTick = 0;
+
+    // Auto-tree tracking: map root target PID -> TargetApp config
+    struct WatchedRoot {
+        DWORD rootPid = 0;
+        std::string targetId;
+        std::set<DWORD> knownPids;
+    };
+    std::vector<WatchedRoot> m_watchedRoots;
+
+    SOCKET m_statsSock = INVALID_SOCKET;
+    SOCKET m_logSock = INVALID_SOCKET;
+    int m_logPort = 0;
+
+    std::atomic<bool> m_running{ false };
+    std::thread m_telemetryThread;
+    std::thread m_watcherThread;
+    std::function<void(const std::string&, const json&)> m_notifyCb;
+    HWND m_mainHwnd = NULL;
+
+public:
+    void SetMainHwnd(HWND hwnd) { m_mainHwnd = hwnd; }
+};

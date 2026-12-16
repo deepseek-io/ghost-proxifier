@@ -13,11 +13,16 @@ foreach(OUTPUTCONFIG ${CMAKE_CONFIGURATION_TYPES})
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${OUTPUTCONFIG} ${CMAKE_SOURCE_DIR}/bin)
 endforeach()
 
+option(BUILD_GUI "Build Ghost Proxifier WebView2 GUI" ON)
+
 add_subdirectory(minhook)
 add_subdirectory(core)
-# CLI is x64-only (manages both x64 and x86 injections)
+# CLI and GUI are x64-only (manage both x64 and x86 injections)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_subdirectory(cli)
+    if(BUILD_GUI)
+        add_subdirectory(gui)
+    endif()
 endif()
 
 # Install

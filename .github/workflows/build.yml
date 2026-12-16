@@ -1,0 +1,45 @@
+name: Build Ghost Proxifier GUI
+
+on:
+  push:
+    branches: [gui, master]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure x64
+        run: cmake -S . -B build_x64 -G "Visual Studio 17 2022" -A x64
+
+      - name: Build x64 Release
+        run: cmake --build build_x64 --config Release --parallel
+
+      - name: Configure x86
+        run: cmake -S . -B build_x86 -G "Visual Studio 17 2022" -A Win32
+
+      - name: Build x86 Release
+        run: cmake --build build_x86 --config Release --parallel
+
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item bin\*.exe dist\
+          Copy-Item bin\*.dll dist\
+          Copy-Item bin\config.json dist\
+          Copy-Item -Recurse bin\ui dist\ui
+          Get-ChildItem -Recurse dist | Select-Object FullName, Length
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhostProxifier-GUI-win64
+          path: dist/
+          if-no-files-found: error

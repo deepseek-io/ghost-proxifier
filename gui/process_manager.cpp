@@ -1,0 +1,574 @@
+#include <windows.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <commdlg.h>
+#include <objidl.h>
+#include <gdiplus.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#include "process_manager.h"
+#include "ghost_injector.h"
+
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "ole32.lib")
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    if (len <= 0) return L"";
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], len);
+    return w;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    if (len <= 0) return "";
+    std::string s(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], len, NULL, NULL);
+    return s;
+}
+
+std::wstring GetExeDirectory() {
+    wchar_t buf[MAX_PATH] = {};
+    GetModuleFileNameW(NULL, buf, MAX_PATH);
+    std::wstring dir(buf);
+    size_t pos = dir.find_last_of(L"\\/");
+    return (pos != std::wstring::npos) ? dir.substr(0, pos + 1) : L".\\";
+}
+
+std::wstring GetFileNameFromPath(const std::wstring& path) {
+    size_t pos = path.find_last_of(L"\\/");
+    return (pos != std::wstring::npos) ? path.substr(pos + 1) : path;
+}
+
+static std::wstring ToLowerWide(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+    return s;
+}
+
+bool IsPid64Bit(DWORD pid) {
+#ifdef _WIN64
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return true;
+    BOOL isWow64 = FALSE;
+    BOOL ok = IsWow64Process(h, &isWow64);
+    CloseHandle(h);
+    return ok ? !isWow64 : true;
+#else
+    (void)pid;
+    return false;
+#endif
+}
+
+bool IsPidInjected(DWORD pid) {
+    return IsDllLoadedW(pid, L"ghost_core");
+}
+
+std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
+    std::vector<RunningProcessItem> result;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return result;
+
+    DWORD selfPid = GetCurrentProcessId();
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4 || pe.th32ProcessID == selfPid) {
+                continue;
+            }
+            RunningProcessItem item;
+            item.pid = pe.th32ProcessID;
+            item.parentPid = pe.th32ParentProcessID;
+            item.name = pe.szExeFile;
+
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (h) {
+                wchar_t path[MAX_PATH] = {};
+                DWORD sz = MAX_PATH;
+                if (QueryFullProcessImageNameW(h, 0, path, &sz)) {
+                    item.fullPath = path;
+                }
+                BOOL isWow64 = FALSE;
+                if (IsWow64Process(h, &isWow64)) {
+                    item.is64Bit = !isWow64;
+                }
+                CloseHandle(h);
+            }
+            item.injected = IsDllLoadedW(pe.th32ProcessID, L"ghost_core");
+            result.push_back(std::move(item));
+        } while (Process32NextW(snap, &pe));
+    }
+
+    CloseHandle(snap);
+    return result;
+}
+
+std::vector<DWORD> CollectProcessTree(DWORD rootPid) {
+    std::vector<DWORD> all;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return all;
+
+    std::vector<std::pair<DWORD, DWORD>> pairs; // (pid, ppid)
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            pairs.emplace_back(pe.th32ProcessID, pe.th32ParentProcessID);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    std::vector<DWORD> queue = { rootPid };
+    for (size_t i = 0; i < queue.size(); ++i) {
+        DWORD parent = queue[i];
+        for (const auto& p : pairs) {
+            if (p.second == parent && p.first != rootPid &&
+                std::find(all.begin(), all.end(), p.first) == all.end()) {
+                all.push_back(p.first);
+                queue.push_back(p.first);
+            }
+        }
+    }
+    return all;
+}
+
+bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg) {
+    std::wstring iniPath = dllDir + L"ghost_config.ini";
+    std::ofstream f(iniPath);
+    if (!f.is_open()) return false;
+    f << "proxy=" << cfg.proxyIp << "\n";
+    f << "port=" << cfg.proxyPort << "\n";
+    f << "dns=" << cfg.dnsIp << "\n";
+    f << "dns_port=" << cfg.dnsPort << "\n";
+    f << "dns_mode=" << cfg.dnsMode << "\n";
+    f << "node=" << cfg.nodeName << "\n";
+    f << "sync=" << (cfg.syncHandshake ? "1" : "0") << "\n";
+    f << "log_port=" << cfg.logPort << "\n";
+    f << "stats_port=" << cfg.statsPort << "\n";
+    return true;
+}
+
+static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
+    SetEnvironmentVariableA("GHOST_PROXY", cfg.proxyIp.c_str());
+    SetEnvironmentVariableA("GHOST_PROXY_PORT", std::to_string(cfg.proxyPort).c_str());
+    SetEnvironmentVariableA("GHOST_DNS", cfg.dnsIp.c_str());
+    SetEnvironmentVariableA("GHOST_DNS_PORT", std::to_string(cfg.dnsPort).c_str());
+    SetEnvironmentVariableA("GHOST_DNS_MODE", cfg.dnsMode.c_str());
+    SetEnvironmentVariableA("GHOST_NODE", cfg.nodeName.c_str());
+    SetEnvironmentVariableA("GHOST_SYNC", cfg.syncHandshake ? "1" : "0");
+    SetEnvironmentVariableA("GHOST_LOG_PORT", std::to_string(cfg.logPort).c_str());
+    SetEnvironmentVariableA("GHOST_STATS_PORT", std::to_string(cfg.statsPort).c_str());
+    if (!cfg.guid.empty()) {
+        SetEnvironmentVariableA("GHOST_GUID", cfg.guid.c_str());
+    }
+}
+
+bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError) {
+    std::wstring exeDir = GetExeDirectory();
+    bool target64 = IsPid64Bit(pid);
+    std::wstring dllPath = exeDir + (target64 ? L"ghost_core_x64.dll" : L"ghost_core_x86.dll");
+
+    if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        outError = "Core DLL not found: " + WideToUtf8(dllPath);
+        return false;
+    }
+
+    ApplyGhostEnvToSelf(cfg);
+    WriteDllConfigFile(exeDir, cfg);
+
+    if (!InjectDllW(pid, dllPath.c_str())) {
+        outError = "Failed to inject PID " + std::to_string(pid) + " (try running as Administrator for elevated targets)";
+        return false;
+    }
+    return true;
+}
+
+static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& cfg) {
+    std::map<std::wstring, std::wstring, bool(*)(const std::wstring&, const std::wstring&)> envMap(
+        [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+
+    LPWCH rawEnv = GetEnvironmentStringsW();
+    if (rawEnv) {
+        for (LPWCH p = rawEnv; *p; p += wcslen(p) + 1) {
+            std::wstring entry(p);
+            size_t eq = entry.find(L'=');
+            if (eq != std::wstring::npos && eq > 0) {
+                envMap[entry.substr(0, eq)] = entry.substr(eq + 1);
+            }
+        }
+        FreeEnvironmentStringsW(rawEnv);
+    }
+
+    envMap[L"GHOST_PROXY"] = Utf8ToWide(cfg.proxyIp);
+    envMap[L"GHOST_PROXY_PORT"] = std::to_wstring(cfg.proxyPort);
+    envMap[L"GHOST_DNS"] = Utf8ToWide(cfg.dnsIp);
+    envMap[L"GHOST_DNS_PORT"] = std::to_wstring(cfg.dnsPort);
+    envMap[L"GHOST_DNS_MODE"] = Utf8ToWide(cfg.dnsMode);
+    envMap[L"GHOST_NODE"] = Utf8ToWide(cfg.nodeName);
+    envMap[L"GHOST_SYNC"] = cfg.syncHandshake ? L"1" : L"0";
+    envMap[L"GHOST_LOG_PORT"] = std::to_wstring(cfg.logPort);
+    envMap[L"GHOST_STATS_PORT"] = std::to_wstring(cfg.statsPort);
+    if (!cfg.guid.empty()) {
+        envMap[L"GHOST_GUID"] = Utf8ToWide(cfg.guid);
+    }
+
+    std::vector<wchar_t> block;
+    for (const auto& kv : envMap) {
+        std::wstring line = kv.first + L"=" + kv.second;
+        block.insert(block.end(), line.begin(), line.end());
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
+bool LaunchProcessSuspendedAndInject(
+    const std::wstring& exePath,
+    const std::wstring& args,
+    const ProxyLaunchConfig& cfg,
+    DWORD& outPid,
+    std::string& outError) {
+    outPid = 0;
+    if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        outError = "Target executable does not exist: " + WideToUtf8(exePath);
+        return false;
+    }
+
+    std::wstring cmdLine = L"\"" + exePath + L"\"";
+    if (!args.empty()) {
+        cmdLine += L" " + args;
+    }
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    std::wstring workDir;
+    size_t slash = exePath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        workDir = exePath.substr(0, slash);
+    }
+
+    std::wstring exeDir = GetExeDirectory();
+    WriteDllConfigFile(exeDir, cfg);
+    std::vector<wchar_t> envBlock = BuildChildEnvironmentBlock(cfg);
+
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(
+            exePath.c_str(),
+            cmdBuf.data(),
+            NULL, NULL, FALSE,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            envBlock.data(),
+            workDir.empty() ? NULL : workDir.c_str(),
+            &si, &pi)) {
+        DWORD err = GetLastError();
+        outError = "CreateProcessW failed (error " + std::to_string(err) + ")";
+        return false;
+    }
+
+    outPid = pi.dwProcessId;
+    bool target64 = IsPid64Bit(pi.dwProcessId);
+    std::wstring dllPath = exeDir + (target64 ? L"ghost_core_x64.dll" : L"ghost_core_x86.dll");
+
+    if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        outError = "Core DLL not found: " + WideToUtf8(dllPath);
+        return false;
+    }
+
+    bool injected = InjectDllW(pi.dwProcessId, dllPath.c_str());
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (!injected) {
+        outError = "Process started (PID " + std::to_string(outPid) + ") but DLL injection failed";
+        return false;
+    }
+    return true;
+}
+
+bool LaunchProxyTerminal(bool usePowerShell, const ProxyLaunchConfig& cfg, DWORD& outPid, std::string& outError) {
+    wchar_t sysDir[MAX_PATH] = {};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring exePath;
+    if (usePowerShell) {
+        // Prefer pwsh.exe if installed, otherwise Windows PowerShell
+        wchar_t pwshPath[MAX_PATH] = {};
+        if (SearchPathW(NULL, L"pwsh.exe", NULL, MAX_PATH, pwshPath, NULL) > 0) {
+            exePath = pwshPath;
+        } else {
+            exePath = std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        }
+    } else {
+        exePath = std::wstring(sysDir) + L"\\cmd.exe";
+    }
+
+    std::wstring args = usePowerShell ? L"-NoExit" : L"/K echo Ghost Proxifier Proxy Terminal Ready";
+    std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    std::wstring exeDir = GetExeDirectory();
+    WriteDllConfigFile(exeDir, cfg);
+    std::vector<wchar_t> envBlock = BuildChildEnvironmentBlock(cfg);
+
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(
+            exePath.c_str(),
+            cmdBuf.data(),
+            NULL, NULL, FALSE,
+            CREATE_NEW_CONSOLE | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            envBlock.data(),
+            NULL,
+            &si, &pi)) {
+        outError = "Failed to launch terminal (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    outPid = pi.dwProcessId;
+    bool target64 = IsPid64Bit(pi.dwProcessId);
+    std::wstring dllPath = exeDir + (target64 ? L"ghost_core_x64.dll" : L"ghost_core_x86.dll");
+    bool ok = InjectDllW(pi.dwProcessId, dllPath.c_str());
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (!ok) {
+        outError = "Terminal launched (PID " + std::to_string(outPid) + ") but injection failed";
+        return false;
+    }
+    return true;
+}
+
+bool EjectProcessByPid(DWORD pid, std::string& outError) {
+    HANDLE h = OpenProcess(
+        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+        PROCESS_VM_READ | PROCESS_VM_OPERATION,
+        FALSE, pid);
+    if (!h) {
+        outError = "Cannot open process " + std::to_string(pid) + " (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    HMODULE mods[1024];
+    DWORD needed = 0;
+    bool found = false;
+    bool unloaded = false;
+
+    if (EnumProcessModulesEx(h, mods, sizeof(mods), &needed, LIST_MODULES_ALL)) {
+        DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 1024);
+        for (DWORD i = 0; i < count; i++) {
+            wchar_t name[MAX_PATH] = {};
+            if (GetModuleBaseNameW(h, mods[i], name, MAX_PATH)) {
+                if (wcsstr(ToLowerWide(name).c_str(), L"ghost_core")) {
+                    found = true;
+                    LPTHREAD_START_ROUTINE freeLib = (LPTHREAD_START_ROUTINE)GetProcAddress(
+                        GetModuleHandleA("kernel32.dll"), "FreeLibrary");
+                    if (!freeLib) {
+                        outError = "FreeLibrary not found";
+                        break;
+                    }
+                    HANDLE t = CreateRemoteThread(h, NULL, 0, freeLib, mods[i], 0, NULL);
+                    if (!t) {
+                        outError = "CreateRemoteThread failed (error " + std::to_string(GetLastError()) + ")";
+                        break;
+                    }
+                    WaitForSingleObject(t, 5000);
+                    DWORD exitCode = 0;
+                    GetExitCodeThread(t, &exitCode);
+                    CloseHandle(t);
+                    unloaded = (exitCode != 0);
+                    if (!unloaded) {
+                        outError = "FreeLibrary returned FALSE";
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    CloseHandle(h);
+
+    if (!found) {
+        outError = "ghost_core not loaded in PID " + std::to_string(pid);
+        return false;
+    }
+    return unloaded;
+}
+
+bool TerminateProcessByPid(DWORD pid, std::string& outError) {
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (!h) {
+        outError = "Cannot open PID " + std::to_string(pid) + " for termination";
+        return false;
+    }
+    BOOL ok = TerminateProcess(h, 1);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        outError = "TerminateProcess failed (error " + std::to_string(err) + ")";
+        return false;
+    }
+    return true;
+}
+
+ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath) {
+    ResolvedShortcut res;
+    IShellLinkW* psl = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&psl);
+    if (FAILED(hr) || !psl) return res;
+
+    IPersistFile* ppf = nullptr;
+    hr = psl->QueryInterface(IID_IPersistFile, (void**)&ppf);
+    if (SUCCEEDED(hr) && ppf) {
+        if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READ))) {
+            wchar_t target[MAX_PATH] = {};
+            wchar_t args[1024] = {};
+            wchar_t dir[MAX_PATH] = {};
+            if (SUCCEEDED(psl->GetPath(target, MAX_PATH, NULL, SLGP_RAWPATH)) && target[0]) {
+                psl->GetArguments(args, 1024);
+                psl->GetWorkingDirectory(dir, MAX_PATH);
+                res.ok = true;
+                res.targetPath = target;
+                res.args = args;
+                res.workDir = dir;
+            }
+        }
+        ppf->Release();
+    }
+    psl->Release();
+    return res;
+}
+
+std::wstring ShowOpenTargetFileDialog(HWND owner) {
+    wchar_t fileBuf[MAX_PATH] = {};
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"可执行文件与快捷方式 (*.exe;*.lnk)\0*.exe;*.lnk\0应用程序 (*.exe)\0*.exe\0快捷方式 (*.lnk)\0*.lnk\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS;
+    if (GetOpenFileNameW(&ofn)) {
+        return fileBuf;
+    }
+    return L"";
+}
+
+// ---- Icon Extraction to PNG Base64 ----
+
+static std::string Base64Encode(const BYTE* data, size_t len) {
+    static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b = (uint32_t)data[i] << 16;
+        if (i + 1 < len) b |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < len) b |= (uint32_t)data[i + 2];
+        out.push_back(kTable[(b >> 18) & 0x3F]);
+        out.push_back(kTable[(b >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTable[(b >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTable[b & 0x3F] : '=');
+    }
+    return out;
+}
+
+static bool GetPngEncoderClsid(CLSID* outClsid) {
+    UINT num = 0, size = 0;
+    Gdiplus::GetImageEncodersSize(&num, &size);
+    if (size == 0) return false;
+    std::vector<BYTE> buf(size);
+    auto* pInfo = (Gdiplus::ImageCodecInfo*)buf.data();
+    Gdiplus::GetImageEncoders(num, size, pInfo);
+    for (UINT i = 0; i < num; ++i) {
+        if (wcscmp(pInfo[i].MimeType, L"image/png") == 0) {
+            *outClsid = pInfo[i].Clsid;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ExtractIconDataUri(const std::wstring& exePath) {
+    if (exePath.empty()) return "";
+    static std::mutex s_iconMutex;
+    static std::map<std::wstring, std::string> s_iconCache;
+
+    std::wstring key = ToLowerWide(exePath);
+    {
+        std::lock_guard<std::mutex> lock(s_iconMutex);
+        auto it = s_iconCache.find(key);
+        if (it != s_iconCache.end()) return it->second;
+    }
+
+    SHFILEINFOW sfi = {};
+    if (!SHGetFileInfoW(exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) || !sfi.hIcon) {
+        return "";
+    }
+
+    std::string uri;
+    CLSID pngClsid;
+    if (GetPngEncoderClsid(&pngClsid)) {
+        ICONINFO ii = {};
+        if (GetIconInfo(sfi.hIcon, &ii)) {
+            BITMAP bm = {};
+            if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+                Gdiplus::Bitmap bmp(bm.bmWidth, bm.bmHeight, PixelFormat32bppARGB);
+                Gdiplus::BitmapData data;
+                Gdiplus::Rect rect(0, 0, bm.bmWidth, bm.bmHeight);
+                if (bmp.LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+                    HDC hdc = GetDC(NULL);
+                    BITMAPINFO bi = {};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = bm.bmWidth;
+                    bi.bmiHeader.biHeight = -bm.bmHeight; // top-down
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    GetDIBits(hdc, ii.hbmColor, 0, bm.bmHeight, data.Scan0, &bi, DIB_RGB_COLORS);
+                    ReleaseDC(NULL, hdc);
+                    bmp.UnlockBits(&data);
+
+                    IStream* pStream = nullptr;
+                    if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &pStream)) && pStream) {
+                        if (bmp.Save(pStream, &pngClsid, NULL) == Gdiplus::Ok) {
+                            HGLOBAL hMem = NULL;
+                            if (SUCCEEDED(GetHGlobalFromStream(pStream, &hMem)) && hMem) {
+                                SIZE_T sz = GlobalSize(hMem);
+                                void* ptr = GlobalLock(hMem);
+                                if (ptr && sz > 0) {
+                                    uri = "data:image/png;base64," + Base64Encode((const BYTE*)ptr, sz);
+                                    GlobalUnlock(hMem);
+                                }
+                            }
+                        }
+                        pStream->Release();
+                    }
+                }
+            }
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        }
+    }
+    DestroyIcon(sfi.hIcon);
+
+    std::lock_guard<std::mutex> lock(s_iconMutex);
+    s_iconCache[key] = uri;
+    return uri;
+}
