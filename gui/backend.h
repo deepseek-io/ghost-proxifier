@@ -55,6 +55,7 @@ struct DnsSettings {
 };
 
 struct AppSettings {
+    std::string language = "zh-CN"; // "zh-CN" | "en"
     std::string checkUrl = "http://www.google.com/generate_204";
     int checkIntervalSec = 60;
     std::string logLevel = "info";

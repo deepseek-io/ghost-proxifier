@@ -2,9 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
 #include <shlobj.h>
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -17,9 +15,7 @@
 #include "process_manager.h"
 
 #pragma comment(lib, "ws2_32.lib")
-#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
 #pragma comment(lib, "shell32.lib")
-#endif
 
 static std::string CurrentTimeHMS() {
     std::time_t now = std::time(nullptr);
@@ -87,9 +83,37 @@ void Backend::EnsureDefaultConfig() {
     }
 }
 
+static std::wstring GetGuiUserDataDirectory() {
+    wchar_t localAppData[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, localAppData))) {
+        std::wstring dir = std::wstring(localAppData) + L"\\GhostProxifierGUI\\";
+        SHCreateDirectoryExW(NULL, dir.c_str(), NULL);
+        return dir;
+    }
+    return GetExeDirectory();
+}
+
+static std::wstring GetUserConfigPath() {
+    return GetGuiUserDataDirectory() + L"config.json";
+}
+
 void Backend::LoadConfig() {
-    std::wstring cfgPath = GetExeDirectory() + L"config.json";
-    std::ifstream f(cfgPath.c_str());
+    std::wstring userCfgPath = GetUserConfigPath();
+    std::wstring legacyCfgPath = GetExeDirectory() + L"config.json";
+    DWORD userAttr = GetFileAttributesW(userCfgPath.c_str());
+    bool hasUserCfg = (userAttr != INVALID_FILE_ATTRIBUTES && !(userAttr & FILE_ATTRIBUTE_DIRECTORY));
+    bool migratedFromLegacy = false;
+
+    std::wstring loadPath = userCfgPath;
+    if (!hasUserCfg) {
+        DWORD legAttr = GetFileAttributesW(legacyCfgPath.c_str());
+        if (legAttr != INVALID_FILE_ATTRIBUTES && !(legAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+            loadPath = legacyCfgPath;
+            migratedFromLegacy = true;
+        }
+    }
+
+    std::ifstream f(loadPath.c_str());
     json cfg = json::object();
     if (f.is_open()) {
         try {
@@ -99,7 +123,8 @@ void Backend::LoadConfig() {
         }
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
 
     if (cfg.contains("dns") && cfg["dns"].is_object()) {
         m_dns.enabled = cfg["dns"].value("enabled", true);
@@ -168,11 +193,18 @@ void Backend::LoadConfig() {
 
     if (cfg.contains("settings") && cfg["settings"].is_object()) {
         const auto& s = cfg["settings"];
+        std::string lang = s.value("language", "zh-CN");
+        m_settings.language = (lang == "en") ? "en" : "zh-CN";
         m_settings.checkUrl = s.value("checkUrl", "http://www.google.com/generate_204");
         m_settings.checkIntervalSec = s.value("checkIntervalSec", 60);
         m_settings.logLevel = s.value("logLevel", "info");
         m_settings.minimizeToTray = s.value("minimizeToTray", true);
         m_settings.strictDns = s.value("strictDns", true);
+    }
+    }
+
+    if (migratedFromLegacy || !hasUserCfg) {
+        SaveConfig();
     }
 }
 
@@ -229,6 +261,7 @@ void Backend::SaveConfig() {
         cfg["groups"] = std::move(grpArr);
 
         cfg["settings"] = {
+            {"language", m_settings.language},
             {"checkUrl", m_settings.checkUrl},
             {"checkIntervalSec", m_settings.checkIntervalSec},
             {"logLevel", m_settings.logLevel},
@@ -237,10 +270,14 @@ void Backend::SaveConfig() {
         };
     }
 
-    std::wstring cfgPath = GetExeDirectory() + L"config.json";
-    std::ofstream f(cfgPath.c_str());
+    std::wstring cfgPath = GetUserConfigPath();
+    std::wstring tmpPath = cfgPath + L".tmp";
+    std::ofstream f(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
     if (f.is_open()) {
-        f << cfg.dump(2);
+        std::string dumped = cfg.dump(2);
+        f.write(dumped.data(), (std::streamsize)dumped.size());
+        f.close();
+        MoveFileExW(tmpPath.c_str(), cfgPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
 }
 
@@ -1130,6 +1167,7 @@ json Backend::BuildDashboardState() {
             {"blockDoh", m_dns.blockDoh}
         }},
         {"settings", {
+            {"language", m_settings.language},
             {"checkUrl", m_settings.checkUrl},
             {"checkIntervalSec", m_settings.checkIntervalSec},
             {"logLevel", m_settings.logLevel},
@@ -1540,6 +1578,21 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         json checks = json::array();
         std::wstring exeDir = GetExeDirectory();
 
+        UpstreamNode activeNode = FindUpstreamSnapshot("");
+        std::string checkUrl;
+        std::string dnsServer;
+        int dnsPort = 53;
+        bool dnsEnabled = true;
+        bool isEn = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            checkUrl = m_settings.checkUrl;
+            dnsServer = m_dns.server;
+            dnsPort = m_dns.port;
+            dnsEnabled = m_dns.enabled;
+            isEn = (m_settings.language == "en");
+        }
+
         // 1. Core binaries check
         const wchar_t* reqFiles[] = {
             L"ghost_core_x64.dll",
@@ -1559,42 +1612,34 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
             missingMsg += missing[i];
         }
         checks.push_back({
-            {"name", "核心注入组件完整性"},
+            {"name", isEn ? "Core Injection Components" : "核心注入组件完整性"},
             {"ok", missing.empty()},
             {"ms", 0},
-            {"detail", missing.empty() ? "x64 / x86 核心 DLL 与 Launcher 均已就绪" : ("缺失文件: " + missingMsg)}
+            {"detail", missing.empty()
+                ? (isEn ? "x64 / x86 core DLLs & launchers ready" : "x64 / x86 核心 DLL 与 Launcher 均已就绪")
+                : ((isEn ? "Missing files: " : "缺失文件: ") + missingMsg)}
         });
-
-        // Resolve active upstream & DNS settings
-        UpstreamNode activeNode = FindUpstreamSnapshot("");
-        std::string checkUrl;
-        std::string dnsServer;
-        int dnsPort = 53;
-        bool dnsEnabled = true;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            checkUrl = m_settings.checkUrl;
-            dnsServer = m_dns.server;
-            dnsPort = m_dns.port;
-            dnsEnabled = m_dns.enabled;
-        }
 
         // 2. Upstream TCP connect check
         int tcpLat = TestSingleUpstream(activeNode, "");
         checks.push_back({
-            {"name", "上游代理 TCP 端口连通 (" + activeNode.name + ")"},
+            {"name", (isEn ? "Upstream TCP Port (" : "上游代理 TCP 端口连通 (") + activeNode.name + ")"},
             {"ok", tcpLat >= 0},
             {"ms", tcpLat >= 0 ? tcpLat : 0},
-            {"detail", tcpLat >= 0 ? ("已连接 " + activeNode.addr) : ("无法连接 " + activeNode.addr + "，请确认代理客户端已启动")}
+            {"detail", tcpLat >= 0
+                ? ((isEn ? "Connected to " : "已连接 ") + activeNode.addr)
+                : ((isEn ? "Cannot connect to " : "无法连接 ") + activeNode.addr + (isEn ? "; ensure your proxy client is running" : "，请确认代理客户端已启动"))}
         });
 
         // 3. Upstream HTTP/SOCKS5 proxy check
         int httpLat = (tcpLat >= 0) ? TestSingleUpstream(activeNode, checkUrl) : -2;
         checks.push_back({
-            {"name", "上游 " + activeNode.type + " 代理转发测试"},
+            {"name", (isEn ? "Upstream " : "上游 ") + activeNode.type + (isEn ? " Forwarding Check" : " 代理转发测试")},
             {"ok", httpLat >= 0},
             {"ms", httpLat >= 0 ? httpLat : 0},
-            {"detail", httpLat >= 0 ? ("通过 " + activeNode.addr + " 请求检测地址成功") : ("经由 " + activeNode.addr + " 请求检测地址超时或认证/握手失败")}
+            {"detail", httpLat >= 0
+                ? ((isEn ? "Probe request succeeded via " : "通过 ") + activeNode.addr + (isEn ? "" : " 请求检测地址成功"))
+                : ((isEn ? "Probe request timed out or handshake/auth failed via " : "经由 ") + activeNode.addr + (isEn ? "" : " 请求检测地址超时或认证/握手失败"))}
         });
 
         // 4. Proxy DNS-over-TCP tunnel check (HTTP CONNECT or SOCKS5 CONNECT to dnsServer:dnsPort)
@@ -1603,9 +1648,9 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         std::string dnsDetail;
         if (!dnsEnabled) {
             dnsOk = true;
-            dnsDetail = "当前配置为系统直连 DNS（未开启代理隧道解析）";
+            dnsDetail = isEn ? "Using direct system DNS (proxy DNS tunnel disabled)" : "当前配置为系统直连 DNS（未开启代理隧道解析）";
         } else if (tcpLat < 0) {
-            dnsDetail = "上游代理未连通，跳过 DNS 隧道测试";
+            dnsDetail = isEn ? "Upstream proxy unreachable, skipped DNS tunnel check" : "上游代理未连通，跳过 DNS 隧道测试";
         } else {
             size_t colon = activeNode.addr.rfind(':');
             std::string ip = (colon != std::string::npos) ? activeNode.addr.substr(0, colon) : "";
@@ -1625,7 +1670,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                     if (_stricmp(activeNode.type.c_str(), "SOCKS5") == 0) {
                         std::string serr;
                         tunnelReady = Socks5TunnelHandshake(ds, dnsServer, dnsPort, activeNode.username, activeNode.password, serr);
-                        if (!tunnelReady) dnsDetail = serr;
+                        if (!tunnelReady) dnsDetail = isEn ? ("SOCKS5 tunnel handshake failed: " + serr) : serr;
                     } else {
                         std::string authHdr;
                         if (!activeNode.username.empty() || !activeNode.password.empty()) {
@@ -1637,7 +1682,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                         char hbuf[512] = {};
                         int hn = recv(ds, hbuf, sizeof(hbuf) - 1, 0);
                         tunnelReady = (hn > 0 && std::string(hbuf, hn).find(" 200 ") != std::string::npos);
-                        if (!tunnelReady) dnsDetail = "上游代理拒绝 CONNECT " + dnsServer + ":" + std::to_string(dnsPort);
+                        if (!tunnelReady) dnsDetail = (isEn ? "Upstream proxy rejected CONNECT " : "上游代理拒绝 CONNECT ") + dnsServer + ":" + std::to_string(dnsPort);
                     }
 
                     if (tunnelReady) {
@@ -1656,20 +1701,21 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                         if (rn >= 14) {
                             int ansCount = (rbuf[8] << 8) | rbuf[9];
                             dnsOk = true;
-                            dnsDetail = "通过 " + activeNode.type + " 隧道解析 " + dnsServer + ":" + std::to_string(dnsPort) +
-                                " 成功（返回 " + std::to_string(ansCount) + " 条记录）";
+                            dnsDetail = isEn
+                                ? ("Resolved via " + activeNode.type + " tunnel to " + dnsServer + ":" + std::to_string(dnsPort) + " (" + std::to_string(ansCount) + " records)")
+                                : ("通过 " + activeNode.type + " 隧道解析 " + dnsServer + ":" + std::to_string(dnsPort) + " 成功（返回 " + std::to_string(ansCount) + " 条记录）");
                         } else {
-                            dnsDetail = "代理隧道已建立，但远程 DNS 无响应";
+                            dnsDetail = isEn ? "Tunnel open, but remote DNS did not respond" : "代理隧道已建立，但远程 DNS 无响应";
                         }
                     }
                 } else {
-                    dnsDetail = "连接上游代理失败";
+                    dnsDetail = isEn ? "Failed to connect to upstream proxy" : "连接上游代理失败";
                 }
                 closesocket(ds);
             }
         }
         checks.push_back({
-            {"name", "代理 DNS 隧道解析测试"},
+            {"name", isEn ? "Proxy DNS Tunnel Check" : "代理 DNS 隧道解析测试"},
             {"ok", dnsOk},
             {"ms", dnsMs},
             {"detail", dnsDetail}
@@ -2016,6 +2062,10 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
     if (method == "settings/update") {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (params.contains("language")) {
+                std::string lang = params.value("language", m_settings.language);
+                m_settings.language = (lang == "en") ? "en" : "zh-CN";
+            }
             if (params.contains("checkUrl")) m_settings.checkUrl = params.value("checkUrl", m_settings.checkUrl);
             if (params.contains("checkIntervalSec")) m_settings.checkIntervalSec = params.value("checkIntervalSec", m_settings.checkIntervalSec);
             if (params.contains("logLevel")) m_settings.logLevel = params.value("logLevel", m_settings.logLevel);

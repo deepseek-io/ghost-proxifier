@@ -33,7 +33,6 @@ jobs:
           New-Item -ItemType Directory -Force dist-standard | Out-Null
           Copy-Item bin\*.exe dist-standard\
           Copy-Item bin\*.dll dist-standard\
-          Copy-Item bin\config.json dist-standard\
           Copy-Item -Recurse bin\ui dist-standard\ui
           Get-ChildItem -Recurse dist-standard | Select-Object FullName, Length
 
@@ -48,7 +47,6 @@ jobs:
           New-Item -ItemType Directory -Force dist-pro | Out-Null
           Copy-Item bin\*.exe dist-pro\
           Copy-Item bin\*.dll dist-pro\
-          Copy-Item bin\config.json dist-pro\
           Copy-Item -Recurse bin\ui dist-pro\ui
           Get-ChildItem -Recurse dist-pro | Select-Object FullName, Length
 

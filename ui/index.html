@@ -16,41 +16,44 @@
       </div>
 
       <nav class="nav-list" id="navList">
-        <button class="nav-item active" data-page="processes" title="进程管理">
+        <button class="nav-item active" data-page="processes" data-i18n-title="nav.processes" title="进程管理">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
-          <span>进程管理</span>
+          <span data-i18n="nav.processes">进程管理</span>
         </button>
-        <button class="nav-item" data-page="dns" title="DNS 安全">
+        <button class="nav-item" data-page="dns" data-i18n-title="nav.dns" title="DNS 安全">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/></svg>
-          <span>DNS 安全</span>
+          <span data-i18n="nav.dns">DNS 安全</span>
         </button>
-        <button class="nav-item" data-page="upstream" title="上游节点">
+        <button class="nav-item" data-page="upstream" data-i18n-title="nav.upstream" title="上游节点">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2"/></svg>
-          <span>上游节点</span>
+          <span data-i18n="nav.upstream">上游节点</span>
         </button>
-        <button class="nav-item" data-page="traffic" title="流量统计">
+        <button class="nav-item" data-page="traffic" data-i18n-title="nav.traffic" title="流量统计">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-6"/></svg>
-          <span>流量统计</span>
+          <span data-i18n="nav.traffic">流量统计</span>
         </button>
-        <button class="nav-item" data-page="settings" title="设置">
+        <button class="nav-item" data-page="settings" data-i18n-title="nav.settings" title="设置">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.82-.33 1.7 1.7 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.51 1.7 1.7 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .33-1.82 1.7 1.7 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.51-1 1.7 1.7 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.82.33H9a1.7 1.7 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
-          <span>设置</span>
+          <span data-i18n="nav.settings">设置</span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
         <div class="sidebar-status-row">
-          <span class="muted">上游状态</span>
+          <span class="muted" data-i18n="sidebar.upstreamStatus">上游状态</span>
           <span class="status-badge" id="sidebarStatusBadge">
             <span class="dot dot-gray" id="sidebarStatusDot"></span>
             <span id="sidebarStatusText">未配置</span>
           </span>
         </div>
         <div class="sidebar-node-info" id="sidebarNodeInfo">未选定节点</div>
-        <div class="sidebar-version" id="sidebarVersion">开源版 · v1.0.0</div>
+        <div class="sidebar-bottom-row">
+          <div class="sidebar-version" id="sidebarVersion">开源版 · v1.0.0</div>
+          <button type="button" class="lang-pill-btn" id="btnToggleLang" title="Switch Language">中/EN</button>
+        </div>
       </div>
 
-      <button class="sidebar-edge-toggle" id="btnToggleSidebar" title="展开/收起侧边栏">›</button>
+      <button class="sidebar-edge-toggle" id="btnToggleSidebar" data-i18n-title="sidebar.toggleTitle" title="展开/收起侧边栏">›</button>
     </aside>
 
     <!-- Main Area -->
@@ -60,68 +63,68 @@
         <header class="page-header">
           <div>
             <div class="title-with-pill">
-              <h1>活动进程</h1>
-              <span class="mini-green-pill" id="homeTreePill">子进程自动追踪</span>
+              <h1 data-i18n="home.title">活动进程</h1>
+              <span class="mini-green-pill" id="homeTreePill" data-i18n="home.treePill">子进程自动追踪</span>
             </div>
-            <p class="subtitle">只有被注入的进程才会通过代理隧道</p>
+            <p class="subtitle" data-i18n="home.subtitle">只有被注入的进程才会通过代理隧道</p>
           </div>
           <div class="top-pill" id="topProxyPill">
             <span class="dot dot-gray" id="topPillDot"></span>
             <span id="topPillStatus">未选择节点</span>
             <span class="pill-sep">|</span>
             <span id="topPillNode" class="pill-node">-</span>
-            <button class="pill-btn" data-goto="upstream">去设置</button>
+            <button class="pill-btn" data-goto="upstream" data-i18n="home.pill.goto">去设置</button>
           </div>
         </header>
 
         <div class="quick-actions-5">
           <button class="action-card" id="btnSmartDrop">
             <div class="action-icon purple-soft">⚡</div>
-            <div class="action-title">智能探测</div>
-            <div class="action-desc">拖入快捷方式或exe</div>
+            <div class="action-title" data-i18n="qa.smart.title">智能探测</div>
+            <div class="action-desc" data-i18n="qa.smart.desc">拖入快捷方式或exe</div>
           </button>
           <button class="action-card" id="btnPickFile">
             <div class="action-icon blue-soft">+</div>
-            <div class="action-title">手动选择</div>
-            <div class="action-desc">手动选择快捷方式或exe</div>
+            <div class="action-title" data-i18n="qa.pick.title">手动选择</div>
+            <div class="action-desc" data-i18n="qa.pick.desc">手动选择快捷方式或exe</div>
           </button>
           <button class="action-card" id="btnTaskManager">
             <div class="action-icon sky-soft">☰</div>
-            <div class="action-title">任务管理器</div>
-            <div class="action-desc">从任务管理器选择exe</div>
+            <div class="action-title" data-i18n="qa.task.title">任务管理器</div>
+            <div class="action-desc" data-i18n="qa.task.desc">从任务管理器选择exe</div>
           </button>
           <button class="action-card" id="btnOpenCmd">
             <div class="action-icon violet-soft">&gt;_</div>
-            <div class="action-title">CMD 终端</div>
-            <div class="action-desc">打开已注入的命令提示符</div>
+            <div class="action-title" data-i18n="qa.cmd.title">CMD 终端</div>
+            <div class="action-desc" data-i18n="qa.cmd.desc">打开已注入的命令提示符</div>
           </button>
           <button class="action-card" id="btnOpenPs">
             <span class="card-corner-tag">PS</span>
             <div class="action-icon cyan-soft">&gt;_</div>
-            <div class="action-title">PowerShell 终端</div>
-            <div class="action-desc">打开已注入的 PowerShell</div>
+            <div class="action-title" data-i18n="qa.ps.title">PowerShell 终端</div>
+            <div class="action-desc" data-i18n="qa.ps.desc">打开已注入的 PowerShell</div>
           </button>
         </div>
 
         <div class="workspace-split no-detail" id="workspaceSplit">
           <div class="workspace-left">
             <div class="section-header">
-              <h2>已托管进程</h2>
+              <h2 data-i18n="home.targetsTitle">已托管进程</h2>
               <div class="section-header-right">
                 <span class="muted small" id="targetsCountLabel">0 个应用 · 拖拽卡片可合并分组</span>
-                <button class="btn ghost small-btn" id="btnHomeImportOfficial" title="从本机 %LOCALAPPDATA%\GhostProxifier 一键导入上游代理节点与托管 exe">↓ 导入官方配置</button>
+                <button class="btn ghost small-btn" id="btnHomeImportOfficial" data-i18n="home.importBtn" data-i18n-title="home.importBtnTitle" title="从本机 %LOCALAPPDATA%\GhostProxifier 一键导入上游代理节点与托管 exe">↓ 导入官方配置</button>
               </div>
             </div>
             <div class="app-grid" id="targetsGrid"></div>
 
             <div class="section-header" style="margin-top: 22px;">
-              <h2>代理终端</h2>
+              <h2 data-i18n="home.terminalsTitle">代理终端</h2>
               <span class="muted small" id="terminalsCountLabel">0 个终端</span>
             </div>
             <div class="app-grid" id="terminalsGrid"></div>
 
             <div class="section-header" style="margin-top: 22px;">
-              <h2>活跃注入实例</h2>
+              <h2 data-i18n="home.activeProcsTitle">活跃注入实例</h2>
               <span class="muted small" id="activeProcsCountLabel">0 个进程</span>
             </div>
             <div class="active-procs-list" id="activeProcsList"></div>
@@ -137,63 +140,55 @@
                 </div>
               </div>
               <div class="detail-head-ops">
-                <button class="icon-close-btn hidden" id="btnDetailHeaderEdit" title="编辑完整配置">✎</button>
-                <button class="icon-close-btn" id="btnCloseDetail" title="关闭侧栏">✕</button>
+                <button class="icon-close-btn hidden" id="btnDetailHeaderEdit" data-i18n-title="detail.editTitle" title="编辑完整配置">✎</button>
+                <button class="icon-close-btn" id="btnCloseDetail" data-i18n-title="detail.closeTitle" title="关闭侧栏">✕</button>
               </div>
             </div>
             <div class="detail-path-bar" id="detailPath" title="">-</div>
 
             <div class="detail-interactive-cfg" id="detailInteractiveConfig">
-              <div class="detail-sec-title">⚙ 代理配置</div>
+              <div class="detail-sec-title" data-i18n="detail.proxyCfg">⚙ 代理配置</div>
               <div class="detail-cfg-list">
                 <div class="detail-cfg-card">
-                  <span class="detail-cfg-label">监听模式</span>
+                  <span class="detail-cfg-label" data-i18n="detail.trackMode">监听模式</span>
                   <select id="detailTreeSelect" class="detail-pill-select">
-                    <option value="1">智能探测</option>
-                    <option value="0">仅主进程</option>
+                    <option value="1" data-i18n="detail.trackSmart">智能探测</option>
+                    <option value="0" data-i18n="detail.trackRoot">仅主进程</option>
                   </select>
                 </div>
                 <div class="detail-cfg-card">
-                  <span class="detail-cfg-label">上游节点</span>
+                  <span class="detail-cfg-label" data-i18n="detail.upstream">上游节点</span>
                   <select id="detailNodeSelect" class="detail-pill-select"></select>
                 </div>
                 <div class="detail-cfg-card">
-                  <span class="detail-cfg-label">DNS 安全</span>
+                  <span class="detail-cfg-label" data-i18n="detail.dns">DNS 安全</span>
                   <select id="detailDnsSelect" class="detail-pill-select">
-                    <option value="dot">DoT (安全防漏)</option>
-                    <option value="system">系统 DNS</option>
+                    <option value="dot" data-i18n="detail.dnsDot">DoT (安全防漏)</option>
+                    <option value="system" data-i18n="detail.dnsSystem">系统 DNS</option>
                   </select>
                 </div>
                 <div class="detail-cfg-card">
-                  <span class="detail-cfg-label">同步握手</span>
+                  <span class="detail-cfg-label" data-i18n="detail.sync">同步握手</span>
                   <select id="detailSyncSelect" class="detail-pill-select neutral">
-                    <option value="0">已关闭</option>
-                    <option value="1">已开启</option>
+                    <option value="0" data-i18n="detail.syncOff">已关闭</option>
+                    <option value="1" data-i18n="detail.syncOn">已开启</option>
                   </select>
                 </div>
               </div>
             </div>
 
             <div class="detail-kv hidden" id="detailKvReadonly">
-              <div class="kv-row"><span>上游节点</span><strong id="detailNode">跟随全局</strong></div>
-              <div class="kv-row"><span>DNS 模式</span><strong id="detailDns">DoT (安全防漏)</strong></div>
-              <div class="kv-row"><span>同步握手</span><strong id="detailSync">关闭 (Async)</strong></div>
-              <div class="kv-row"><span>子进程追踪</span><strong id="detailTree">自动追踪</strong></div>
+              <div class="kv-row"><span data-i18n="detail.upstream">上游节点</span><strong id="detailNode">-</strong></div>
+              <div class="kv-row"><span data-i18n="detail.kvDns">DNS 模式</span><strong id="detailDns">-</strong></div>
+              <div class="kv-row"><span data-i18n="detail.sync">同步握手</span><strong id="detailSync">-</strong></div>
+              <div class="kv-row"><span data-i18n="detail.kvTree">子进程追踪</span><strong id="detailTree">-</strong></div>
             </div>
 
             <div class="detail-instances">
-              <div class="detail-sub">活动实例 (<span id="detailInstCount">0</span>)</div>
+              <div class="detail-sub"><span data-i18n="detail.instances">活动实例</span> (<span id="detailInstCount">0</span>)</div>
               <div id="detailInstList" class="inst-list"></div>
             </div>
-            <div class="detail-actions">
-              <button class="btn primary" id="btnDetailLaunch">启动并代理</button>
-              <button class="btn secondary" id="btnDetailInjectRunning">注入已运行实例</button>
-              <div class="btn-row">
-                <button class="btn ghost" id="btnDetailEdit">编辑</button>
-                <button class="btn danger-ghost" id="btnDetailStop">终止</button>
-                <button class="btn danger-ghost" id="btnDetailRemove">移除</button>
-              </div>
-            </div>
+            <div class="detail-actions"></div>
           </aside>
         </div>
       </section>
@@ -202,39 +197,39 @@
       <section class="page" id="page-dns">
         <header class="page-header">
           <div>
-            <h1>DNS 安全配置</h1>
-            <p class="subtitle">管理 DNS 解析配置，增强隐私保护并防止域名污染</p>
+            <h1 data-i18n="dns.title">DNS 安全配置</h1>
+            <p class="subtitle" data-i18n="dns.subtitle">管理 DNS 解析配置，增强隐私保护并防止域名污染</p>
           </div>
-          <button class="btn ghost" id="btnClearDnsLogs">清空拦截记录</button>
+          <button class="btn ghost" id="btnClearDnsLogs" data-i18n="dns.clearLogs">清空拦截记录</button>
         </header>
 
         <div class="dns-hero-grid">
-          <div class="dns-hero-card clickable" id="dnsServerCard" title="点击修改主解析服务器">
+          <div class="dns-hero-card clickable" id="dnsServerCard" data-i18n-title="dns.editHint" title="点击修改主解析服务器">
             <div class="dns-card-top">
-              <span class="dns-card-label">主解析服务器</span>
+              <span class="dns-card-label" data-i18n="dns.primaryLabel">主解析服务器</span>
               <span class="badge badge-green" id="dnsModeBadge">正在使用代理隧道</span>
             </div>
             <div class="dns-ip-row">
               <span class="dns-ip-big" id="dnsIpDisplay">8.8.8.8</span>
               <span class="dns-port-pill" id="dnsPortDisplay">PORT 53</span>
             </div>
-            <div class="dns-card-foot">✎ 点击卡片编辑 DNS 服务器 IP 与端口</div>
+            <div class="dns-card-foot" data-i18n="dns.editHint">✎ 点击卡片编辑 DNS 服务器 IP 与端口</div>
           </div>
 
           <div class="dns-hero-card">
             <div class="dns-card-top">
-              <span class="dns-card-label">DoH 防泄漏保护</span>
-              <span class="badge badge-green">内核已内置</span>
+              <span class="dns-card-label" data-i18n="dns.dohLabel">DoH 防泄漏保护</span>
+              <span class="badge badge-green" data-i18n="dns.dohBuiltin">内核已内置</span>
             </div>
-            <div class="dns-doh-title">8.8.8.8 / 1.1.1.1 自动阻断</div>
-            <div class="dns-card-foot">🛡 自动拦截直连 DoH 端点，迫使流量通过代理隧道解析</div>
+            <div class="dns-doh-title" data-i18n="dns.dohTitle">8.8.8.8 / 1.1.1.1 自动阻断</div>
+            <div class="dns-card-foot" data-i18n="dns.dohFoot">🛡 自动拦截直连 DoH 端点，迫使流量通过代理隧道解析</div>
           </div>
         </div>
 
         <div class="setting-card" style="margin-top: 16px;">
           <div class="setting-info">
-            <div class="setting-title">拦截并代理本地 DNS</div>
-            <div class="setting-desc">将所有被注入进程的 DNS 解析请求重定向至上游代理，防止 DNS 污染与泄漏</div>
+            <div class="setting-title" data-i18n="dns.switchTitle">拦截并代理本地 DNS</div>
+            <div class="setting-desc" data-i18n="dns.switchDesc">将所有被注入进程的 DNS 解析请求重定向至上游代理，防止 DNS 污染与泄漏</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="dnsEnabledSwitch" />
@@ -244,18 +239,18 @@
 
         <div class="dns-log-section">
           <div class="section-header" style="margin-top: 24px;">
-            <h2>最近拦截记录</h2>
+            <h2 data-i18n="dns.logsTitle">最近拦截记录</h2>
             <span class="muted small" id="dnsLogCount">0 条</span>
           </div>
           <div class="table-shell">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th style="width: 100px;">时间</th>
-                  <th>域名</th>
-                  <th>解析 IP (修正)</th>
-                  <th style="width: 120px;">来源</th>
-                  <th style="width: 90px;">状态</th>
+                  <th style="width: 100px;" data-i18n="dns.colTime">时间</th>
+                  <th data-i18n="dns.colDomain">域名</th>
+                  <th data-i18n="dns.colIps">解析 IP (修正)</th>
+                  <th style="width: 120px;" data-i18n="dns.colSource">来源</th>
+                  <th style="width: 90px;" data-i18n="dns.colStatus">状态</th>
                 </tr>
               </thead>
               <tbody id="dnsLogsBody"></tbody>
@@ -268,14 +263,14 @@
       <section class="page" id="page-upstream">
         <header class="page-header">
           <div>
-            <h1>上游代理节点</h1>
-            <p class="subtitle">管理所有流量的最终出口，支持 SOCKS5 / HTTP（含认证）</p>
+            <h1 data-i18n="up.title">上游代理节点</h1>
+            <p class="subtitle" data-i18n="up.subtitle">管理所有流量的最终出口，支持 SOCKS5 / HTTP（含认证）</p>
           </div>
           <div class="header-col-right">
             <div class="header-actions">
-              <button class="btn ghost" id="btnUpImportOfficial" title="从本机 %LOCALAPPDATA%\GhostProxifier 导入官方版代理节点与托管 exe">↓ 导入官方</button>
-              <button class="btn ghost" id="btnTestAllUpstreams">⚡ 检测全部延迟</button>
-              <button class="btn primary" id="btnAddUpstream">+ 添加节点</button>
+              <button class="btn ghost" id="btnUpImportOfficial" data-i18n="up.importShort" data-i18n-title="home.importBtnTitle" title="从本机 %LOCALAPPDATA%\GhostProxifier 导入官方版代理节点与托管 exe">↓ 导入官方</button>
+              <button class="btn ghost" id="btnTestAllUpstreams" data-i18n="up.testAll">⚡ 检测全部延迟</button>
+              <button class="btn primary" id="btnAddUpstream" data-i18n="up.addNode">+ 添加节点</button>
             </div>
             <div class="sync-note" id="upstreamSyncNote">● 尚未检测 · URL 检测</div>
           </div>
@@ -286,17 +281,17 @@
 
           <aside class="status-sidebar">
             <div class="status-box">
-              <div class="status-box-title">节点状态</div>
+              <div class="status-box-title" data-i18n="up.panelTitle">节点状态</div>
               <div class="status-metric-row">
-                <span class="muted">当前节点可用性</span>
+                <span class="muted" data-i18n="up.panelAvail">当前节点可用性</span>
                 <strong id="upPanelAvail" class="text-green">待检测</strong>
               </div>
               <div class="avail-bar"><div class="avail-fill" id="upPanelBar" style="width: 0%;"></div></div>
               <div class="status-metric-row">
-                <span class="muted">上游健康检测</span>
+                <span class="muted" data-i18n="up.panelHealth">上游健康检测</span>
                 <strong class="text-primary" id="upPanelLatency">URL 检测 · -</strong>
               </div>
-              <p class="status-hint">
+              <p class="status-hint" data-i18n="up.panelHint">
                 检测逻辑：Ghost 按「设置 → 网络检测」里设定的检测地址，经该节点发起一次检测。
               </p>
             </div>
@@ -310,34 +305,34 @@
           <div class="traffic-main">
             <header class="page-header">
               <div>
-                <h1>流量与性能统计</h1>
-                <p class="subtitle">实时监控隧道流量和各个进程的网络占用情况</p>
+                <h1 data-i18n="tf.title">流量与性能统计</h1>
+                <p class="subtitle" data-i18n="tf.subtitle">实时监控隧道流量和各个进程的网络占用情况</p>
               </div>
               <div class="header-actions">
-                <button class="btn ghost" id="btnExportReport">↓ 导出报表</button>
-                <button class="btn ghost" id="btnClearLogs">清空日志</button>
+                <button class="btn ghost" id="btnExportReport" data-i18n="tf.exportCsv">↓ 导出报表</button>
+                <button class="btn ghost" id="btnClearLogs" data-i18n="tf.clearLogs">清空日志</button>
               </div>
             </header>
 
             <div class="kpi-grid-3">
               <div class="kpi-card">
-                <div class="kpi-label">总下载</div>
+                <div class="kpi-label" data-i18n="tf.kpiDown">总下载</div>
                 <div class="kpi-value text-green" id="kpiTotalDown">0 <span class="kpi-unit">B</span></div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-label">总上传</div>
+                <div class="kpi-label" data-i18n="tf.kpiUp">总上传</div>
                 <div class="kpi-value text-primary" id="kpiTotalUp">0 <span class="kpi-unit">B</span></div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-label">活动连接数</div>
+                <div class="kpi-label" data-i18n="tf.kpiConns">活动连接数</div>
                 <div class="kpi-value" id="kpiTotalConns">0</div>
               </div>
             </div>
 
             <div class="card chart-card">
               <div class="card-title-row">
-                <h3>实时吞吐量（过去 60 秒）</h3>
-                <span class="muted small">当前峰值: <strong id="chartPeakLabel">0 B/s</strong></span>
+                <h3 data-i18n="tf.chartTitle">实时吞吐量（过去 60 秒）</h3>
+                <span class="muted small"><span data-i18n="tf.chartPeak">当前峰值:</span> <strong id="chartPeakLabel">0 B/s</strong></span>
               </div>
               <div class="chart-box">
                 <div class="chart-yaxis" id="chartYAxis">
@@ -352,18 +347,18 @@
             </div>
 
             <div class="section-header" style="margin-top: 20px;">
-              <h2>流量排行</h2>
+              <h2 data-i18n="tf.rankTitle">流量排行</h2>
               <span class="muted small" id="trafficProcCount">0 个进程</span>
             </div>
             <div class="table-shell">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>进程</th>
-                    <th>下载</th>
-                    <th>上传</th>
-                    <th>连接数</th>
-                    <th>节点</th>
+                    <th data-i18n="tf.colProc">进程</th>
+                    <th data-i18n="tf.colDown">下载</th>
+                    <th data-i18n="tf.colUp">上传</th>
+                    <th data-i18n="tf.colConns">连接数</th>
+                    <th data-i18n="tf.colNode">节点</th>
                   </tr>
                 </thead>
                 <tbody id="trafficRankingBody"></tbody>
@@ -372,16 +367,16 @@
 
             <div class="card log-card" style="margin-top: 18px;">
               <div class="card-title-row">
-                <h3>实时内核日志</h3>
+                <h3 data-i18n="tf.logsTitle">实时内核日志</h3>
                 <div class="inline-form">
                   <select id="logFilterTag" class="input small-input">
-                    <option value="">全部标签</option>
+                    <option value="" data-i18n="tf.filterAll">全部标签</option>
                     <option value="Proxy">Proxy</option>
                     <option value="DNS">DNS</option>
                     <option value="Init">Init</option>
-                    <option value="FAIL">错误/失败</option>
+                    <option value="FAIL" data-i18n="tf.filterFail">错误/失败</option>
                   </select>
-                  <input type="text" id="logFilterText" class="input small-input" placeholder="过滤关键词..." />
+                  <input type="text" id="logFilterText" class="input small-input" data-i18n-ph="tf.filterPh" placeholder="过滤关键词..." />
                 </div>
               </div>
               <div class="log-box" id="liveLogBox"></div>
@@ -390,16 +385,16 @@
 
           <aside class="status-sidebar">
             <div class="status-box">
-              <div class="status-box-title">网络诊断</div>
+              <div class="status-box-title" data-i18n="tf.diagTitle">网络诊断</div>
               <div class="status-metric-row">
-                <span class="muted">平均延迟 (HTTP)</span>
+                <span class="muted" data-i18n="tf.diagAvgLat">平均延迟 (HTTP)</span>
                 <strong class="text-red" id="kpiAvgLat">-</strong>
               </div>
               <div class="status-metric-row">
-                <span class="muted">活跃已注入进程</span>
+                <span class="muted" data-i18n="tf.diagInjCount">活跃已注入进程</span>
                 <strong class="text-green" id="diagInjectedCount">0</strong>
               </div>
-              <button class="btn ghost full-btn" id="btnRunDiagTest" style="margin-top: 8px;">运行诊断工具</button>
+              <button class="btn ghost full-btn" id="btnRunDiagTest" style="margin-top: 8px;" data-i18n="tf.diagRun">运行诊断工具</button>
             </div>
           </aside>
         </div>
@@ -409,17 +404,29 @@
       <section class="page" id="page-settings">
         <header class="page-header">
           <div>
-            <h1>设置</h1>
-            <p class="subtitle">调整全局行为。改动对此后启动的目标进程生效。</p>
+            <h1 data-i18n="set.title">设置</h1>
+            <p class="subtitle" data-i18n="set.subtitle">调整全局行为。改动对此后启动的目标进程生效。</p>
           </div>
         </header>
 
         <div class="settings-stack">
-          <div class="setting-group-title">泄漏防护</div>
+          <div class="setting-group-title" data-i18n="set.grpGeneral">通用</div>
           <div class="setting-card">
             <div class="setting-info">
-              <div class="setting-title">严格模式</div>
-              <div class="setting-desc">代理 DNS 解析启用时强制走隧道，不回退明文</div>
+              <div class="setting-title" data-i18n="set.langTitle">界面语言</div>
+              <div class="setting-desc" data-i18n="set.langDesc">切换客户端界面显示语言（立即生效）</div>
+            </div>
+            <select id="setLanguage" class="input" style="width: 150px;">
+              <option value="zh-CN">简体中文</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+
+          <div class="setting-group-title" data-i18n="set.grpLeak">泄漏防护</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title" data-i18n="set.strictTitle">严格模式</div>
+              <div class="setting-desc" data-i18n="set.strictDesc">代理 DNS 解析启用时强制走隧道，不回退明文</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="setStrictDns" />
@@ -427,46 +434,46 @@
             </label>
           </div>
 
-          <div class="setting-group-title">网络检测</div>
+          <div class="setting-group-title" data-i18n="set.grpProbe">网络检测</div>
           <div class="setting-card setting-card-col">
             <div class="setting-row-top">
               <div class="setting-info">
-                <div class="setting-title">检测地址</div>
-                <div class="setting-desc">只支持 http://，请求始终经节点发出</div>
+                <div class="setting-title" data-i18n="set.urlTitle">检测地址</div>
+                <div class="setting-desc" data-i18n="set.urlDesc">只支持 http://，请求始终经节点发出</div>
               </div>
               <input type="text" id="setCheckUrl" class="input" style="width: 310px;" />
             </div>
             <div class="setting-row-actions">
-              <button class="btn ghost" id="btnSaveCheckUrl">保存</button>
-              <button class="btn ghost" id="btnResetCheckUrl">恢复默认</button>
+              <button class="btn ghost" id="btnSaveCheckUrl" data-i18n="common.save">保存</button>
+              <button class="btn ghost" id="btnResetCheckUrl" data-i18n="common.resetDefault">恢复默认</button>
             </div>
           </div>
 
           <div class="setting-card">
             <div class="setting-info">
-              <div class="setting-title">检测间隔</div>
-              <div class="setting-desc">后台多久检测一次（或手动触发）</div>
+              <div class="setting-title" data-i18n="set.intervalTitle">检测间隔</div>
+              <div class="setting-desc" data-i18n="set.intervalDesc">后台多久检测一次（或手动触发）</div>
             </div>
             <select id="setCheckInterval" class="input" style="width: 140px;">
-              <option value="60">1 分钟</option>
-              <option value="300">5 分钟</option>
-              <option value="0">仅手动</option>
+              <option value="60" data-i18n="set.int1m">1 分钟</option>
+              <option value="300" data-i18n="set.int5m">5 分钟</option>
+              <option value="0" data-i18n="set.intManual">仅手动</option>
             </select>
           </div>
 
           <div class="setting-card">
             <div class="setting-info">
-              <div class="setting-title">立即检测</div>
-              <div class="setting-desc">所有节点各测一次</div>
+              <div class="setting-title" data-i18n="set.testNowTitle">立即检测</div>
+              <div class="setting-desc" data-i18n="set.testNowDesc">所有节点各测一次</div>
             </div>
-            <button class="btn ghost" id="btnSettingsTestNow">立即检测</button>
+            <button class="btn ghost" id="btnSettingsTestNow" data-i18n="set.testNowTitle">立即检测</button>
           </div>
 
-          <div class="setting-group-title">窗口与托盘</div>
+          <div class="setting-group-title" data-i18n="set.grpTray">窗口与托盘</div>
           <div class="setting-card">
             <div class="setting-info">
-              <div class="setting-title">关闭窗口时最小化到系统托盘</div>
-              <div class="setting-desc">开启后点击关闭按钮将隐藏到右下角托盘，保持子进程追踪不断线</div>
+              <div class="setting-title" data-i18n="set.trayTitle">关闭窗口时最小化到系统托盘</div>
+              <div class="setting-desc" data-i18n="set.trayDesc">开启后点击关闭按钮将隐藏到右下角托盘，保持子进程追踪不断线</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="setMinimizeTray" />
@@ -474,20 +481,20 @@
             </label>
           </div>
 
-          <div class="setting-group-title" id="settingsMigrationTitle">配置迁移</div>
+          <div class="setting-group-title" id="settingsMigrationTitle" data-i18n="set.grpMigrate">配置迁移</div>
           <div class="setting-card" id="settingsMigrationCard">
             <div class="setting-info">
-              <div class="setting-title">一键导入官方版配置</div>
-              <div class="setting-desc">自动读取本机 %LOCALAPPDATA%\GhostProxifier 中的官方版代理服务器（含端口、协议、认证）与托管 exe 列表</div>
+              <div class="setting-title" data-i18n="set.migrateTitle">一键导入官方版配置</div>
+              <div class="setting-desc" data-i18n="set.migrateDesc">自动读取本机 %LOCALAPPDATA%\GhostProxifier 中的官方版代理服务器（含端口、协议、认证）与托管 exe 列表</div>
             </div>
-            <button class="btn secondary" id="btnSettingsImportOfficial">一键导入</button>
+            <button class="btn secondary" id="btnSettingsImportOfficial" data-i18n="set.migrateBtn">一键导入</button>
           </div>
 
-          <div class="setting-group-title">日志与排障</div>
+          <div class="setting-group-title" data-i18n="set.grpLog">日志与排障</div>
           <div class="setting-card">
             <div class="setting-info">
-              <div class="setting-title">日志等级</div>
-              <div class="setting-desc">平时留在 info，排查问题时才用 debug</div>
+              <div class="setting-title" data-i18n="set.logLevelTitle">日志等级</div>
+              <div class="setting-desc" data-i18n="set.logLevelDesc">平时留在 info，排查问题时才用 debug</div>
             </div>
             <select id="setLogLevel" class="input" style="width: 140px;">
               <option value="info">info</option>
@@ -500,25 +507,25 @@
     </main>
   </div>
 
-  <!-- Context Menu for App Cards (matching official style, core-supported items only) -->
+  <!-- Context Menu for App Cards -->
   <div class="context-menu hidden" id="cardContextMenu">
     <button data-ctx="launch">
       <svg viewBox="0 0 24 24" fill="currentColor" style="color:#16a34a;"><path d="M8 5v14l11-7z"/></svg>
-      <span>立即启动</span>
+      <span data-i18n="ctx.launch">立即启动</span>
     </button>
     <button data-ctx="inject">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:#0f54c7;"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
-      <span>注入运行中实例</span>
+      <span data-i18n="ctx.inject">注入运行中实例</span>
     </button>
     <button data-ctx="pinTop">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
-      <span>置于最前</span>
+      <span data-i18n="ctx.pinTop">置于最前</span>
     </button>
     <div class="ctx-sep"></div>
     <div class="ctx-sub-trigger" id="ctxSubUpstream">
       <button type="button" class="ctx-trigger-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2"/></svg>
-        <span style="flex:1;">切换上游</span>
+        <span style="flex:1;" data-i18n="ctx.switchUp">切换上游</span>
         <span class="ctx-arrow">›</span>
       </button>
       <div class="context-submenu hidden" id="ctxSubUpstreamList"></div>
@@ -526,7 +533,7 @@
     <div class="ctx-sub-trigger" id="ctxSubDns">
       <button type="button" class="ctx-trigger-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/></svg>
-        <span style="flex:1;">切换 DNS</span>
+        <span style="flex:1;" data-i18n="ctx.switchDns">切换 DNS</span>
         <span class="ctx-arrow">›</span>
       </button>
       <div class="context-submenu hidden" id="ctxSubDnsList"></div>
@@ -534,7 +541,7 @@
     <div class="ctx-sub-trigger" id="ctxSubGroup">
       <button type="button" class="ctx-trigger-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        <span style="flex:1;">加入卡片组</span>
+        <span style="flex:1;" data-i18n="ctx.addGroup">加入卡片组</span>
         <span class="ctx-arrow">›</span>
       </button>
       <div class="context-submenu hidden" id="ctxSubGroupList"></div>
@@ -542,41 +549,41 @@
     <div class="ctx-sep"></div>
     <button data-ctx="rename">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
-      <span>重命名</span>
+      <span data-i18n="ctx.rename">重命名</span>
     </button>
     <button data-ctx="edit">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      <span>编辑配置</span>
+      <span data-i18n="ctx.edit">编辑配置</span>
     </button>
     <div class="ctx-sep"></div>
     <button data-ctx="stop" class="danger">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"/></svg>
-      <span>终止组进程</span>
+      <span data-i18n="ctx.stop">终止组进程</span>
     </button>
     <button data-ctx="remove" class="danger">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m5 0V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v2"/></svg>
-      <span>移除监视规则</span>
+      <span data-i18n="ctx.remove">移除监视规则</span>
     </button>
   </div>
 
-  <!-- Context Menu for Card Groups (matching card_group.png) -->
+  <!-- Context Menu for Card Groups -->
   <div class="context-menu hidden" id="groupContextMenu">
     <button data-grp-ctx="launchAll">
       <svg viewBox="0 0 24 24" fill="currentColor" style="color:#16a34a;"><path d="M8 5v14l11-7z"/></svg>
-      <span>全部启动</span>
+      <span data-i18n="ctx.grpLaunchAll">全部启动</span>
     </button>
     <button data-grp-ctx="stopAll" class="danger">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"/></svg>
-      <span>全部终止</span>
+      <span data-i18n="ctx.grpStopAll">全部终止</span>
     </button>
     <div class="ctx-sep"></div>
     <button data-grp-ctx="rename">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
-      <span>重命名卡片组</span>
+      <span data-i18n="ctx.grpRename">重命名卡片组</span>
     </button>
     <button data-grp-ctx="dissolve" class="danger">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-      <span>解散卡片组</span>
+      <span data-i18n="ctx.grpDissolve">解散卡片组</span>
     </button>
   </div>
 
@@ -585,16 +592,16 @@
     <div class="modal">
       <div class="modal-head-row">
         <h2 id="renameModalTitle">重命名应用</h2>
-        <button class="modal-close-x" data-close-modal="renameModalBackdrop" title="关闭">✕</button>
+        <button class="modal-close-x" data-close-modal="renameModalBackdrop" data-i18n-title="common.close" title="关闭">✕</button>
       </div>
       <div class="modal-path" id="renameModalPath">-</div>
       <div class="form-field">
-        <label>新显示名称</label>
+        <label data-i18n="modal.rename.label">新显示名称</label>
         <input type="text" id="renameInput" class="input full" />
       </div>
       <div class="modal-actions">
-        <button class="btn ghost" id="btnRenameCancel">取消</button>
-        <button class="btn primary" id="btnRenameSave">保存</button>
+        <button class="btn ghost" id="btnRenameCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn primary" id="btnRenameSave" data-i18n="common.save">保存</button>
       </div>
     </div>
   </div>
@@ -603,13 +610,13 @@
   <div class="modal-backdrop hidden" id="diagModalBackdrop">
     <div class="modal modal-wide" style="max-width: 600px;">
       <div class="modal-head-row">
-        <h2>网络诊断工具</h2>
-        <button class="btn ghost small-btn" id="btnDiagClose">关闭</button>
+        <h2 data-i18n="modal.diag.title">网络诊断工具</h2>
+        <button class="btn ghost small-btn" id="btnDiagClose" data-i18n="common.close">关闭</button>
       </div>
-      <p class="subtitle" style="margin-top:0;margin-bottom:14px;">逐项检查核心注入组件、上游代理握手与 DNS 隧道解析状态</p>
+      <p class="subtitle" style="margin-top:0;margin-bottom:14px;" data-i18n="modal.diag.sub">逐项检查核心注入组件、上游代理握手与 DNS 隧道解析状态</p>
       <div class="diag-list" id="diagResultsList"></div>
       <div class="modal-actions" style="margin-top: 16px;">
-        <button class="btn primary" id="btnDiagRerun">重新检测</button>
+        <button class="btn primary" id="btnDiagRerun" data-i18n="modal.diag.rerun">重新检测</button>
       </div>
     </div>
   </div>
@@ -619,50 +626,50 @@
     <div class="modal">
       <div class="modal-head-row">
         <h2 id="targetModalTitle">配置新程序</h2>
-        <button class="modal-close-x" data-close-modal="targetModalBackdrop" title="关闭">✕</button>
+        <button class="modal-close-x" data-close-modal="targetModalBackdrop" data-i18n-title="common.close" title="关闭">✕</button>
       </div>
       <div class="modal-path" id="targetModalPath">-</div>
 
       <div class="form-field">
-        <label>应用显示名称</label>
+        <label data-i18n="modal.target.name">应用显示名称</label>
         <input type="text" id="targetNameInput" class="input full" />
       </div>
       <div class="form-field">
-        <label>启动参数（可选）</label>
-        <input type="text" id="targetArgsInput" class="input full" placeholder="例如 --proxy-bypass-list=..." />
+        <label data-i18n="modal.target.args">启动参数（可选）</label>
+        <input type="text" id="targetArgsInput" class="input full" data-i18n-ph="modal.target.argsPh" placeholder="例如 --proxy-bypass-list=..." />
       </div>
       <div class="form-field">
-        <label>上游节点 (Upstream Node)</label>
+        <label data-i18n="modal.target.node">上游节点 (Upstream Node)</label>
         <select id="targetNodeSelect" class="input full"></select>
       </div>
       <div class="form-field">
-        <label>DNS 拦截与代理</label>
+        <label data-i18n="modal.target.dns">DNS 拦截与代理</label>
         <select id="targetDnsSelect" class="input full">
-          <option value="dot">DoT (安全防漏)</option>
-          <option value="system">系统 DNS (直连)</option>
+          <option value="dot" data-i18n="detail.dnsDot">DoT (安全防漏)</option>
+          <option value="system" data-i18n="modal.target.dnsSystem">系统 DNS (直连)</option>
         </select>
       </div>
       <div class="form-field">
-        <label>同步握手 (Synchronous Handshake)</label>
+        <label data-i18n="modal.target.sync">同步握手 (Synchronous Handshake)</label>
         <select id="targetSyncSelect" class="input full">
-          <option value="0">关闭 (Async，推荐)</option>
-          <option value="1">开启 (Sync)</option>
+          <option value="0" data-i18n="modal.target.syncOff">关闭 (Async，推荐)</option>
+          <option value="1" data-i18n="modal.target.syncOn">开启 (Sync)</option>
         </select>
       </div>
       <label class="checkbox-row">
         <input type="checkbox" id="targetTreeCheck" checked />
-        <span>自动追踪并注入后续派生的子进程（适合浏览器、IDE 等多进程应用）</span>
+        <span data-i18n="modal.target.tree">自动追踪并注入后续派生的子进程（适合浏览器、IDE 等多进程应用）</span>
       </label>
 
       <div class="target-running-warn hidden" id="targetRunningWarn">
         <div class="target-warn-text" id="targetRunningWarnText">▲ 目标程序当前已在后台运行，需关闭后才能启动代理</div>
-        <button type="button" class="btn danger-solid small-btn" id="btnTargetKillRunning">⏻ 终止后台进程树</button>
+        <button type="button" class="btn danger-solid small-btn" id="btnTargetKillRunning" data-i18n="modal.target.killRunning">⏻ 终止后台进程树</button>
       </div>
 
       <div class="modal-actions">
-        <button class="btn ghost" id="btnTargetCancel">取消</button>
-        <button class="btn secondary" id="btnTargetSaveOnly">仅保存</button>
-        <button class="btn primary" id="btnTargetSaveLaunch">开始代理</button>
+        <button class="btn ghost" id="btnTargetCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn secondary" id="btnTargetSaveOnly" data-i18n="modal.target.saveOnly">仅保存</button>
+        <button class="btn primary" id="btnTargetSaveLaunch" data-i18n="modal.target.saveLaunch">开始代理</button>
       </div>
     </div>
   </div>
@@ -671,21 +678,21 @@
   <div class="modal-backdrop hidden" id="dnsModalBackdrop">
     <div class="modal">
       <div class="modal-head-row">
-        <h2>编辑主解析服务器</h2>
-        <button class="modal-close-x" data-close-modal="dnsModalBackdrop" title="关闭">✕</button>
+        <h2 data-i18n="modal.dns.title">编辑主解析服务器</h2>
+        <button class="modal-close-x" data-close-modal="dnsModalBackdrop" data-i18n-title="common.close" title="关闭">✕</button>
       </div>
-      <div class="modal-path">配置通过上游代理转发的远程 DNS IP 与端口</div>
+      <div class="modal-path" data-i18n="modal.dns.sub">配置通过上游代理转发的远程 DNS IP 与端口</div>
       <div class="form-field">
-        <label>DNS 服务器 IP</label>
+        <label data-i18n="modal.dns.ip">DNS 服务器 IP</label>
         <input type="text" id="dnsModalIpInput" class="input full" placeholder="8.8.8.8" />
       </div>
       <div class="form-field">
-        <label>端口</label>
+        <label data-i18n="modal.dns.port">端口</label>
         <input type="number" id="dnsModalPortInput" class="input full" placeholder="53" />
       </div>
       <div class="modal-actions">
-        <button class="btn ghost" id="btnDnsModalCancel">取消</button>
-        <button class="btn primary" id="btnDnsModalSave">保存</button>
+        <button class="btn ghost" id="btnDnsModalCancel" data-i18n="common.cancel">取消</button>
+        <button class="btn primary" id="btnDnsModalSave" data-i18n="common.save">保存</button>
       </div>
     </div>
   </div>
@@ -695,33 +702,33 @@
     <div class="modal modal-wide">
       <div class="modal-head-row">
         <div>
-          <h2>智能探测 - 发现本机应用</h2>
-          <p class="subtitle" style="margin-top:2px;">已扫描桌面、开始菜单快捷方式与本地安装目录（也可直接拖拽 .exe / .lnk 到主窗口）</p>
+          <h2 data-i18n="modal.disc.title">智能探测 - 发现本机应用</h2>
+          <p class="subtitle" style="margin-top:2px;" data-i18n="modal.disc.sub">已扫描桌面、开始菜单快捷方式与本地安装目录（也可直接拖拽 .exe / .lnk 到主窗口）</p>
         </div>
-        <button class="btn ghost small-btn" id="btnDiscoverClose">关闭</button>
+        <button class="btn ghost small-btn" id="btnDiscoverClose" data-i18n="common.close">关闭</button>
       </div>
       <div class="task-toolbar">
-        <input type="text" id="discoverSearchInput" class="input" style="flex: 1;" placeholder="搜索应用名称或路径..." />
+        <input type="text" id="discoverSearchInput" class="input" style="flex: 1;" data-i18n-ph="modal.disc.searchPh" placeholder="搜索应用名称或路径..." />
         <select id="discoverSourceFilter" class="input" style="width: 130px;">
-          <option value="">全部来源</option>
-          <option value="桌面">桌面</option>
-          <option value="公共桌面">公共桌面</option>
-          <option value="开始菜单">开始菜单</option>
-          <option value="公共开始菜单">公共开始菜单</option>
-          <option value="本地安装">本地安装</option>
+          <option value="" data-i18n="modal.disc.srcAll">全部来源</option>
+          <option value="桌面" data-i18n="modal.disc.srcDesktop">桌面</option>
+          <option value="公共桌面" data-i18n="modal.disc.srcPubDesktop">公共桌面</option>
+          <option value="开始菜单" data-i18n="modal.disc.srcStart">开始菜单</option>
+          <option value="公共开始菜单" data-i18n="modal.disc.srcPubStart">公共开始菜单</option>
+          <option value="本地安装" data-i18n="modal.disc.srcLocal">本地安装</option>
         </select>
         <label class="checkbox-row" style="margin: 0;">
           <input type="checkbox" id="discoverHideAdded" checked />
-          <span>隐藏已添加</span>
+          <span data-i18n="modal.disc.hideAdded">隐藏已添加</span>
         </label>
-        <button class="btn ghost" id="btnDiscoverRescan">重新扫描</button>
-        <button class="btn secondary" id="btnDiscoverBrowse">手动浏览...</button>
+        <button class="btn ghost" id="btnDiscoverRescan" data-i18n="modal.disc.rescan">重新扫描</button>
+        <button class="btn secondary" id="btnDiscoverBrowse" data-i18n="modal.disc.browse">手动浏览...</button>
       </div>
       <div class="discover-list-wrap" id="discoverListWrap"></div>
       <div class="modal-actions" style="justify-content: space-between; align-items: center; margin-top: 14px;">
         <span class="muted small" id="discoverCountNote">共 0 个可添加应用</span>
         <div class="inline-form">
-          <button class="btn ghost" id="btnDiscoverSelectAll">全选当前</button>
+          <button class="btn ghost" id="btnDiscoverSelectAll" data-i18n="modal.disc.selectAll">全选当前</button>
           <button class="btn primary" id="btnDiscoverAddBatch" disabled>批量添加所选 (0)</button>
         </div>
       </div>
@@ -732,16 +739,16 @@
   <div class="modal-backdrop hidden" id="taskModalBackdrop">
     <div class="modal modal-wide">
       <div class="modal-head-row">
-        <h2>任务管理器（选择要代理的根进程）</h2>
-        <button class="modal-close-x" id="btnTaskClose" title="关闭">✕</button>
+        <h2 data-i18n="modal.task.title">任务管理器（选择要代理的根进程）</h2>
+        <button class="modal-close-x" id="btnTaskClose" data-i18n-title="common.close" title="关闭">✕</button>
       </div>
       <div class="task-toolbar">
-        <input type="text" id="taskSearchInput" class="input" style="flex: 1;" placeholder="搜索进程名称、PID 或路径..." />
+        <input type="text" id="taskSearchInput" class="input" style="flex: 1;" data-i18n-ph="modal.task.searchPh" placeholder="搜索进程名称、PID 或路径..." />
         <label class="checkbox-row" style="margin: 0;">
           <input type="checkbox" id="taskInjectedOnly" />
-          <span>只看已注入</span>
+          <span data-i18n="modal.task.injOnly">只看已注入</span>
         </label>
-        <button class="btn ghost" id="btnTaskRefresh">刷新</button>
+        <button class="btn ghost" id="btnTaskRefresh" data-i18n="common.refresh">刷新</button>
       </div>
       <div class="task-app-list" id="taskAppList"></div>
     </div>
@@ -752,18 +759,18 @@
     <div class="modal modal-upstream">
       <div class="modal-head-row">
         <h2 id="upModalTitle">添加新节点</h2>
-        <button class="modal-close-x" id="btnUpCloseX" data-close-modal="upstreamModalBackdrop" title="关闭">✕</button>
+        <button class="modal-close-x" id="btnUpCloseX" data-close-modal="upstreamModalBackdrop" data-i18n-title="common.close" title="关闭">✕</button>
       </div>
       <div class="form-field">
-        <label>节点名称</label>
-        <input type="text" id="upNameInput" class="input full" placeholder="例如：NekoBox" />
+        <label data-i18n="modal.up.name">节点名称</label>
+        <input type="text" id="upNameInput" class="input full" data-i18n-ph="modal.up.namePh" placeholder="例如：NekoBox" />
       </div>
       <div class="form-field">
-        <label>代理地址 (IP:端口)</label>
+        <label data-i18n="modal.up.addr">代理地址 (IP:端口)</label>
         <input type="text" id="upAddrInput" class="input full" placeholder="127.0.0.1:7897" />
       </div>
       <div class="form-field">
-        <label>连接协议</label>
+        <label data-i18n="modal.up.proto">连接协议</label>
         <select id="upTypeSelect" class="input full">
           <option value="SOCKS5">SOCKS5</option>
           <option value="Mixed">Mixed (HTTP CONNECT)</option>
@@ -771,18 +778,18 @@
         </select>
       </div>
       <div class="form-field">
-        <label>认证用户名（可选）</label>
-        <input type="text" id="upUserInput" class="input full" placeholder="留空表示无认证" autocomplete="off" />
+        <label data-i18n="modal.up.user">认证用户名（可选）</label>
+        <input type="text" id="upUserInput" class="input full" data-i18n-ph="modal.up.credPh" placeholder="留空表示无认证" autocomplete="off" />
       </div>
       <div class="form-field">
-        <label>认证密码（可选）</label>
-        <input type="password" id="upPassInput" class="input full" placeholder="留空表示无认证" autocomplete="off" />
+        <label data-i18n="modal.up.pass">认证密码（可选）</label>
+        <input type="password" id="upPassInput" class="input full" data-i18n-ph="modal.up.credPh" placeholder="留空表示无认证" autocomplete="off" />
       </div>
-      <p class="auth-hint">SOCKS5 用用户名/密码认证（RFC 1929）；HTTP 与 Mixed 用 Proxy-Authorization: Basic（RFC 7617，凭据仅经 Base64 编码、未加密，与上游的连接本身也是明文）。</p>
+      <p class="auth-hint" data-i18n="modal.up.hint">SOCKS5 用用户名/密码认证（RFC 1929）；HTTP 与 Mixed 用 Proxy-Authorization: Basic（RFC 7617，凭据仅经 Base64 编码、未加密，与上游的连接本身也是明文）。</p>
       <div class="modal-switch-row">
         <div class="modal-switch-info">
-          <div class="modal-switch-title">后台自动检测</div>
-          <div class="modal-switch-desc">打开后，这个节点会按设置里的检测间隔持续检测。关闭时只在你点「检测全部延迟」时测一次。当前使用的节点始终检测。</div>
+          <div class="modal-switch-title" data-i18n="modal.up.autoTitle">后台自动检测</div>
+          <div class="modal-switch-desc" data-i18n="modal.up.autoDesc">打开后，这个节点会按设置里的检测间隔持续检测。关闭时只在你点「检测全部延迟」时测一次。当前使用的节点始终检测。</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="upAutoCheckSwitch" />
@@ -790,10 +797,10 @@
         </label>
       </div>
       <div class="modal-actions modal-actions-split">
-        <button class="btn danger-ghost hidden" id="btnUpDelete">删除节点</button>
+        <button class="btn danger-ghost hidden" id="btnUpDelete" data-i18n="modal.up.delete">删除节点</button>
         <div class="inline-form">
-          <button class="btn ghost" id="btnUpCancel">取消</button>
-          <button class="btn primary" id="btnUpSave">保存</button>
+          <button class="btn ghost" id="btnUpCancel" data-i18n="common.cancel">取消</button>
+          <button class="btn primary" id="btnUpSave" data-i18n="common.save">保存</button>
         </div>
       </div>
     </div>
@@ -802,6 +809,7 @@
   <!-- Toast -->
   <div class="toast hidden" id="toast"></div>
 
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

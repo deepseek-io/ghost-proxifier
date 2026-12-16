@@ -14,6 +14,8 @@
     });
   }
 
+  const tr = (k, v) => (window.GhostI18n ? window.GhostI18n.tr(k, v) : k);
+
   let appState = null;
   let selectedTargetId = null;
   let selectedGroupId = null;
@@ -87,14 +89,19 @@
     if (!appState) return;
     const up = appState.activeUpstream;
     const canImport = !!(appState.features && appState.features.officialImport);
-    const editionLabel = appState.edition === 'pro' ? '开源高级版' : '开源通用版';
-    document.getElementById('sidebarNodeInfo').textContent = up ? `${up.addr} (${up.name})` : '未选定节点';
+    const editionLabel = tr('sidebar.editionPrefix');
+    document.getElementById('sidebarNodeInfo').textContent = up ? `${up.addr} (${up.name})` : tr('sidebar.noNode');
     document.getElementById('sidebarVersion').textContent = `${editionLabel} · v${appState.version || '1.0.0'}`;
-    document.getElementById('topPillNode').textContent = up ? up.name : '未配置节点';
+    document.getElementById('topPillNode').textContent = up ? up.name : tr('home.pill.noConfig');
     document.getElementById('btnHomeImportOfficial').classList.toggle('hidden', !canImport);
     document.getElementById('btnUpImportOfficial').classList.toggle('hidden', !canImport);
     document.getElementById('settingsMigrationTitle').classList.toggle('hidden', !canImport);
     document.getElementById('settingsMigrationCard').classList.toggle('hidden', !canImport);
+
+    const langBtn = document.getElementById('btnToggleLang');
+    if (langBtn && window.GhostI18n) {
+      langBtn.textContent = window.GhostI18n.getLang() === 'en' ? '中文' : 'EN';
+    }
 
     const dot = document.getElementById('topPillDot');
     const st = document.getElementById('topPillStatus');
@@ -104,16 +111,16 @@
 
     if (up) {
       dot.className = 'dot dot-green';
-      st.textContent = '代理已开启';
+      st.textContent = tr('home.pill.active');
       sbDot.className = 'dot dot-green';
       sbBadge.style.color = '#16a34a';
-      sb.textContent = '已连接';
+      sb.textContent = tr('sidebar.connected');
     } else {
       dot.className = 'dot dot-gray';
-      st.textContent = '未选择节点';
+      st.textContent = tr('home.pill.none');
       sbDot.className = 'dot dot-gray';
       sbBadge.style.color = '#6c7284';
-      sb.textContent = '未配置';
+      sb.textContent = tr('sidebar.unconfigured');
     }
   }
 
@@ -135,12 +142,13 @@
       if (targetMap.has(id)) groupedIds.add(id);
     }));
 
+    const grpSuffix = groups.length ? tr('home.groupsSuffix', { g: groups.length }) : '';
     document.getElementById('targetsCountLabel').textContent =
-      `${targets.length} 个应用${groups.length ? ` · ${groups.length} 个卡片组` : ''} · 拖拽卡片可合并分组`;
+      tr('home.targetsCount', { n: targets.length, grp: grpSuffix });
     const grid = document.getElementById('targetsGrid');
 
     if (targets.length === 0) {
-      grid.innerHTML = `<div class="empty-box">暂无已托管进程。点击上方「智能探测」或将快捷方式 / .exe 拖进窗口即可添加。</div>`;
+      grid.innerHTML = `<div class="empty-box">${escapeHtml(tr('home.targetsEmpty'))}</div>`;
     } else {
       const groupCardsHtml = groups.map(g => {
         const members = (g.targetIds || []).map(id => targetMap.get(id)).filter(Boolean);
@@ -162,7 +170,7 @@
               ${countBadge}
             </div>
             <div class="app-card-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</div>
-            <div class="group-subline">📁 ${members.length} 项 · ${totalInj} 进程</div>
+            <div class="group-subline">${escapeHtml(tr('home.groupSubline', { members: members.length, inj: totalInj }))}</div>
           </div>
         `;
       }).join('');
@@ -196,7 +204,7 @@
   function renderTerminalsCard() {
     const terms = appState?.terminals || [];
     const injCount = terms.filter(t => t.injected).length;
-    document.getElementById('terminalsCountLabel').textContent = `${terms.length} 个终端`;
+    document.getElementById('terminalsCountLabel').textContent = tr('home.terminalsCount', { n: terms.length });
     const grid = document.getElementById('terminalsGrid');
     const isSelected = selectedTerminalCard;
     grid.innerHTML = `
@@ -209,8 +217,8 @@
           </div>
           ${injCount > 0 ? `<span class="app-count-badge">${injCount}</span>` : ''}
         </div>
-        <div class="app-card-name">代理终端</div>
-        <div class="group-subline">📁 ${injCount} 活跃 · ${terms.length} 终端</div>
+        <div class="app-card-name">${escapeHtml(tr('home.termCardName'))}</div>
+        <div class="group-subline">${escapeHtml(tr('home.termSubline', { active: injCount, total: terms.length }))}</div>
       </div>
     `;
   }
@@ -232,30 +240,30 @@
       kvReadonly.classList.remove('hidden');
       hdrEditBtn.classList.add('hidden');
       document.getElementById('detailIcon').innerHTML = '&gt;_';
-      document.getElementById('detailName').textContent = '代理终端';
-      subStatus.textContent = `${terms.length} 个活跃终端`;
+      document.getElementById('detailName').textContent = tr('home.termCardName');
+      subStatus.textContent = tr('detail.termCount', { n: terms.length });
       subStatus.className = terms.length > 0 ? 'detail-sub-status running' : 'detail-sub-status';
-      document.getElementById('detailPath').textContent = `当前由 GUI 拉起并托管的代理终端 (${terms.length} 个)`;
-      document.getElementById('detailNode').textContent = appState?.activeUpstream?.name || '跟随全局';
-      document.getElementById('detailDns').textContent = appState?.dns?.enabled ? 'DoT (安全防漏)' : '系统 DNS';
-      document.getElementById('detailSync').textContent = '自动注入';
-      document.getElementById('detailTree').textContent = '含子进程';
+      document.getElementById('detailPath').textContent = tr('detail.termPath', { n: terms.length });
+      document.getElementById('detailNode').textContent = appState?.activeUpstream?.name || tr('detail.followGlobal');
+      document.getElementById('detailDns').textContent = appState?.dns?.enabled ? tr('detail.dnsDot') : tr('detail.dnsSystem');
+      document.getElementById('detailSync').textContent = tr('detail.syncOffLong');
+      document.getElementById('detailTree').textContent = tr('detail.treeOnLong');
       document.getElementById('detailInstCount').textContent = String(terms.length);
 
       const listEl = document.getElementById('detailInstList');
       listEl.innerHTML = terms.length === 0
-        ? '<div class="muted small">当前没有打开的代理终端，点击下方快速启动</div>'
+        ? `<div class="muted small">${escapeHtml(tr('detail.termEmpty'))}</div>`
         : terms.map(tm => `
           <div class="inst-item">
             <span>${escapeHtml(tm.name)} (PID ${tm.pid})</span>
-            <button class="btn danger-ghost small-btn" data-kill-pid="${tm.pid}">结束</button>
+            <button class="btn danger-ghost small-btn" data-kill-pid="${tm.pid}">${escapeHtml(tr('common.kill'))}</button>
           </div>
         `).join('');
 
       document.querySelector('.detail-actions').innerHTML = `
-        <button class="btn primary" id="btnTermOpenCmd">打开代理 CMD</button>
-        <button class="btn secondary" id="btnTermOpenPs">打开代理 PowerShell</button>
-        <button class="btn danger-ghost" id="btnTermStopAll">全部终止</button>
+        <button class="btn primary" id="btnTermOpenCmd">${escapeHtml(tr('detail.termOpenCmd'))}</button>
+        <button class="btn secondary" id="btnTermOpenPs">${escapeHtml(tr('detail.termOpenPs'))}</button>
+        <button class="btn danger-ghost" id="btnTermStopAll">${escapeHtml(tr('detail.termStopAll'))}</button>
       `;
       return;
     }
@@ -275,13 +283,13 @@
       hdrEditBtn.classList.add('hidden');
       document.getElementById('detailIcon').innerHTML = '📁';
       document.getElementById('detailName').textContent = grp.name;
-      subStatus.textContent = `${members.length} 个应用 · ${totalInj} 进程`;
+      subStatus.textContent = tr('detail.grpSub', { m: members.length, i: totalInj });
       subStatus.className = totalInj > 0 ? 'detail-sub-status running' : 'detail-sub-status';
-      document.getElementById('detailPath').textContent = `卡片组 · 包含 ${members.length} 个应用`;
-      document.getElementById('detailNode').textContent = '按各应用配置';
-      document.getElementById('detailDns').textContent = '按各应用配置';
-      document.getElementById('detailSync').textContent = '批量调度';
-      document.getElementById('detailTree').textContent = '跟随各成员';
+      document.getElementById('detailPath').textContent = tr('detail.grpPath', { m: members.length });
+      document.getElementById('detailNode').textContent = tr('detail.grpFollow');
+      document.getElementById('detailDns').textContent = tr('detail.grpFollow');
+      document.getElementById('detailSync').textContent = tr('detail.grpBatch');
+      document.getElementById('detailTree').textContent = tr('detail.grpMemberFollow');
       document.getElementById('detailInstCount').textContent = String(totalInj);
 
       const listEl = document.getElementById('detailInstList');
@@ -291,19 +299,19 @@
           <div class="inst-item">
             <span title="${escapeHtml(m.path)}">${escapeHtml(m.name)} ${inj > 0 ? `<b class="text-green">(${inj})</b>` : ''}</span>
             <div class="inline-form">
-              <button class="btn ghost small-btn" data-grp-launch-one="${escapeHtml(m.id)}">启动</button>
-              <button class="btn danger-ghost small-btn" data-grp-remove-one="${escapeHtml(m.id)}">移出</button>
+              <button class="btn ghost small-btn" data-grp-launch-one="${escapeHtml(m.id)}">${escapeHtml(tr('detail.grpLaunchBtn'))}</button>
+              <button class="btn danger-ghost small-btn" data-grp-remove-one="${escapeHtml(m.id)}">${escapeHtml(tr('detail.grpOutBtn'))}</button>
             </div>
           </div>
         `;
       }).join('');
 
       document.querySelector('.detail-actions').innerHTML = `
-        <button class="btn primary" id="btnGrpDetailLaunchAll">全部启动</button>
+        <button class="btn primary" id="btnGrpDetailLaunchAll">${escapeHtml(tr('detail.grpLaunchAll'))}</button>
         <div class="btn-row">
-          <button class="btn ghost" id="btnGrpDetailRename">重命名</button>
-          <button class="btn danger-ghost" id="btnGrpDetailStopAll">全部终止</button>
-          <button class="btn danger-ghost" id="btnGrpDetailDissolve">解散组</button>
+          <button class="btn ghost" id="btnGrpDetailRename">${escapeHtml(tr('detail.grpRename'))}</button>
+          <button class="btn danger-ghost" id="btnGrpDetailStopAll">${escapeHtml(tr('detail.grpStopAll'))}</button>
+          <button class="btn danger-ghost" id="btnGrpDetailDissolve">${escapeHtml(tr('detail.grpDissolve'))}</button>
         </div>
       `;
       return;
@@ -334,13 +342,13 @@
     const allPids = t.runningPids || [];
     const exeBase = String(t.path || '').split(/[\\/]/).pop() || t.name;
     if (injSet.size > 0) {
-      subStatus.textContent = `${exeBase} · 运行中`;
+      subStatus.textContent = tr('detail.subRunning', { exe: exeBase });
       subStatus.className = 'detail-sub-status running';
     } else if (allPids.length > 0) {
-      subStatus.textContent = `${exeBase} · 未注入 (${allPids.length})`;
+      subStatus.textContent = tr('detail.subUninjected', { exe: exeBase, n: allPids.length });
       subStatus.className = 'detail-sub-status';
     } else {
-      subStatus.textContent = `${exeBase} · 未运行`;
+      subStatus.textContent = tr('detail.subStopped', { exe: exeBase });
       subStatus.className = 'detail-sub-status';
     }
 
@@ -358,7 +366,7 @@
 
     if (document.activeElement !== nodeSel) {
       const upstreams = appState.upstreams || [];
-      const optsHtml = `<option value="">跟随全局</option>` +
+      const optsHtml = `<option value="">${escapeHtml(tr('detail.followGlobal'))}</option>` +
         upstreams.map(u => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)}</option>`).join('');
       if (nodeSel.dataset.lastOpts !== optsHtml) {
         nodeSel.innerHTML = optsHtml;
@@ -370,36 +378,36 @@
 
     const listEl = document.getElementById('detailInstList');
     if (allPids.length === 0) {
-      listEl.innerHTML = '<div class="muted small">当前没有运行中的实例</div>';
+      listEl.innerHTML = `<div class="muted small">${escapeHtml(tr('detail.noRunning'))}</div>`;
     } else {
       listEl.innerHTML = allPids.map(pid => {
         const isInj = injSet.has(pid);
         return `
           <div class="inst-item">
             <span>PID ${pid}</span>
-            <span class="badge ${isInj ? 'badge-green' : 'badge-gray'}">${isInj ? '已代理' : '未注入'}</span>
+            <span class="badge ${isInj ? 'badge-green' : 'badge-gray'}">${escapeHtml(tr(isInj ? 'detail.badgeProxied' : 'detail.badgeUninjected'))}</span>
           </div>
         `;
       }).join('');
     }
 
     document.querySelector('.detail-actions').innerHTML = `
-      <button class="btn primary" id="btnDetailLaunch">启动并代理</button>
-      <button class="btn secondary" id="btnDetailInjectRunning">注入已运行实例</button>
+      <button class="btn primary" id="btnDetailLaunch">${escapeHtml(tr('detail.btnLaunch'))}</button>
+      <button class="btn secondary" id="btnDetailInjectRunning">${escapeHtml(tr('detail.btnInjectRunning'))}</button>
       <div class="btn-row">
-        <button class="btn ghost" id="btnDetailEdit">编辑</button>
-        <button class="btn danger-ghost" id="btnDetailStop">终止</button>
-        <button class="btn danger-ghost" id="btnDetailRemove">移除</button>
+        <button class="btn ghost" id="btnDetailEdit">${escapeHtml(tr('detail.btnEdit'))}</button>
+        <button class="btn danger-ghost" id="btnDetailStop">${escapeHtml(tr('detail.btnStop'))}</button>
+        <button class="btn danger-ghost" id="btnDetailRemove">${escapeHtml(tr('detail.btnRemove'))}</button>
       </div>
     `;
   }
 
   function renderActiveInjectedList() {
     const procs = appState?.injectedProcesses || [];
-    document.getElementById('activeProcsCountLabel').textContent = `${procs.length} 个进程`;
+    document.getElementById('activeProcsCountLabel').textContent = tr('home.activeProcsCount', { n: procs.length });
     const listEl = document.getElementById('activeProcsList');
     if (procs.length === 0) {
-      listEl.innerHTML = '<div class="empty-box" style="padding:16px;">暂无活跃注入进程</div>';
+      listEl.innerHTML = `<div class="empty-box" style="padding:16px;">${escapeHtml(tr('home.activeProcsEmpty'))}</div>`;
       return;
     }
     listEl.innerHTML = procs.map(p => `
@@ -407,11 +415,11 @@
         <div class="active-proc-main">
           <span class="dot dot-green"></span>
           <strong>${escapeHtml(p.name)}</strong>
-          <span class="active-proc-meta">PID ${p.pid} (${p.arch}) · ↓ ${formatBytes(p.down)} · ↑ ${formatBytes(p.up)} · 连接 ${p.conns}</span>
+          <span class="active-proc-meta">${escapeHtml(tr('home.procMeta', { pid: p.pid, arch: p.arch, down: formatBytes(p.down), up: formatBytes(p.up), conns: p.conns }))}</span>
         </div>
         <div class="inline-form">
-          <button class="btn ghost small-btn" data-eject-pid="${p.pid}">卸载</button>
-          <button class="btn danger-ghost small-btn" data-kill-pid="${p.pid}">终止</button>
+          <button class="btn ghost small-btn" data-eject-pid="${p.pid}">${escapeHtml(tr('common.eject'))}</button>
+          <button class="btn danger-ghost small-btn" data-kill-pid="${p.pid}">${escapeHtml(tr('common.kill'))}</button>
         </div>
       </div>
     `).join('');
@@ -446,18 +454,18 @@
 
     list.innerHTML = upstreams.map(u => {
       if (u.lastCheck && u.lastCheck > latestCheck) latestCheck = u.lastCheck;
-      let statusLine = '<span class="upstream-status-line">未检测</span>';
+      let statusLine = `<span class="upstream-status-line">${escapeHtml(tr('up.statusUntested'))}</span>`;
       if (u.latencyMs >= 0) {
-        statusLine = `<span class="upstream-status-line ok">${u.latencyMs}ms · <span class="status-dot"></span> 可用</span>`;
+        statusLine = `<span class="upstream-status-line ok">${tr('up.statusOk', { ms: u.latencyMs })}</span>`;
       } else if (u.latencyMs === -2) {
-        statusLine = `<span class="upstream-status-line fail"><span class="status-dot"></span> 不可达</span>`;
+        statusLine = `<span class="upstream-status-line fail">${tr('up.statusFail')}</span>`;
       }
       const hasAuth = !!(u.username && u.username.length > 0);
-      const authTag = hasAuth ? '<span class="upstream-mini-tag" title="已配置代理认证">认证</span>' : '';
-      const autoTag = (!u.active && u.autoCheck) ? '<span class="upstream-mini-tag" title="后台定时检测已开启">自动检测</span>' : '';
+      const authTag = hasAuth ? `<span class="upstream-mini-tag">${escapeHtml(tr('up.tagAuth'))}</span>` : '';
+      const autoTag = (!u.active && u.autoCheck) ? `<span class="upstream-mini-tag">${escapeHtml(tr('up.tagAuto'))}</span>` : '';
       const primaryOpBtn = u.active
-        ? `<button class="btn-node-pill test" data-up-test="${escapeHtml(u.id)}">⚡ 测速</button>`
-        : `<button class="btn-node-pill select" data-up-select="${escapeHtml(u.id)}">✓ 选中</button>`;
+        ? `<button class="btn-node-pill test" data-up-test="${escapeHtml(u.id)}">${escapeHtml(tr('up.btnTest'))}</button>`
+        : `<button class="btn-node-pill select" data-up-select="${escapeHtml(u.id)}">${escapeHtml(tr('up.btnSelect'))}</button>`;
 
       return `
         <div class="upstream-card ${u.active ? 'active' : ''}" data-up-id="${escapeHtml(u.id)}">
@@ -474,12 +482,12 @@
           </div>
           <div class="upstream-right">
             <div class="upstream-meta-col">
-              ${u.active ? '<div><span class="badge badge-green">当前使用</span></div>' : ''}
+              ${u.active ? `<div><span class="badge badge-green">${escapeHtml(tr('up.badgeActive'))}</span></div>` : ''}
               ${statusLine}
             </div>
             <div class="upstream-card-ops">
               ${primaryOpBtn}
-              <button class="btn-node-pill edit" data-up-edit="${escapeHtml(u.id)}">⚙ 设置</button>
+              <button class="btn-node-pill edit" data-up-edit="${escapeHtml(u.id)}">${escapeHtml(tr('up.btnEdit'))}</button>
             </div>
           </div>
         </div>
@@ -487,27 +495,27 @@
     }).join('');
 
     document.getElementById('upstreamSyncNote').textContent = latestCheck
-      ? `● 最近检测时间: ${latestCheck} · URL 检测`
-      : '● 尚未检测 · URL 检测';
+      ? tr('up.syncAt', { time: latestCheck })
+      : tr('up.syncNone');
 
     const act = appState.activeUpstream;
     if (!act || act.latencyMs === -1) {
-      document.getElementById('upPanelAvail').textContent = '待检测';
+      document.getElementById('upPanelAvail').textContent = tr('up.panelUntested');
       document.getElementById('upPanelAvail').className = 'muted';
       document.getElementById('upPanelBar').style.width = '0%';
-      document.getElementById('upPanelLatency').textContent = 'URL 检测 · -';
+      document.getElementById('upPanelLatency').textContent = 'URL · -';
     } else if (act.latencyMs >= 0) {
       document.getElementById('upPanelAvail').textContent = '100.0%';
       document.getElementById('upPanelAvail').className = 'text-green';
       document.getElementById('upPanelBar').style.width = '100%';
       document.getElementById('upPanelBar').style.background = '#16a34a';
-      document.getElementById('upPanelLatency').textContent = `URL 检测 · ${act.latencyMs}ms`;
+      document.getElementById('upPanelLatency').textContent = `URL · ${act.latencyMs}ms`;
     } else {
       document.getElementById('upPanelAvail').textContent = '0%';
       document.getElementById('upPanelAvail').className = 'text-red';
       document.getElementById('upPanelBar').style.width = '100%';
       document.getElementById('upPanelBar').style.background = '#dc2626';
-      document.getElementById('upPanelLatency').textContent = 'URL 检测 · 超时';
+      document.getElementById('upPanelLatency').textContent = tr('up.panelTimeout');
     }
   }
 
@@ -519,18 +527,18 @@
     document.getElementById('dnsPortDisplay').textContent = `PORT ${dns.port || 53}`;
     const badge = document.getElementById('dnsModeBadge');
     if (dns.enabled) {
-      badge.textContent = '正在使用代理隧道';
+      badge.textContent = tr('dns.modeTunnel');
       badge.className = 'badge badge-green';
     } else {
-      badge.textContent = '系统直连 DNS';
+      badge.textContent = tr('dns.modeDirect');
       badge.className = 'badge badge-gray';
     }
 
     const records = appState.dnsLogs || [];
-    document.getElementById('dnsLogCount').textContent = `${records.length} 条`;
+    document.getElementById('dnsLogCount').textContent = tr('dns.logsCount', { n: records.length });
     const body = document.getElementById('dnsLogsBody');
     if (records.length === 0) {
-      body.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无解析记录（当被注入进程查询域名时会实时显示）</td></tr>';
+      body.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">${escapeHtml(tr('dns.logsEmpty'))}</td></tr>`;
     } else {
       body.innerHTML = records.map(r => `
         <tr>
@@ -538,7 +546,7 @@
           <td><strong>${escapeHtml(r.domain)}</strong></td>
           <td class="muted">${escapeHtml(r.ips)}</td>
           <td><span class="badge badge-gray">${escapeHtml(r.kind)}</span></td>
-          <td><span class="badge badge-green">已隧道解析</span></td>
+          <td><span class="badge badge-green">${escapeHtml(tr('dns.tunneled'))}</span></td>
         </tr>
       `).join('');
     }
@@ -584,10 +592,10 @@
 
     // Ranking table
     const procs = [...(appState.injectedProcesses || [])].sort((a, b) => (b.up + b.down) - (a.up + a.down));
-    document.getElementById('trafficProcCount').textContent = `${procs.length} 个进程`;
+    document.getElementById('trafficProcCount').textContent = tr('home.activeProcsCount', { n: procs.length });
     const body = document.getElementById('trafficRankingBody');
     if (procs.length === 0) {
-      body.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无流量数据</td></tr>';
+      body.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">${escapeHtml(tr('tf.rankEmpty'))}</td></tr>`;
     } else {
       body.innerHTML = procs.map(p => `
         <tr>
@@ -632,6 +640,7 @@
   function renderSettingsPage() {
     if (!appState) return;
     const s = appState.settings || {};
+    document.getElementById('setLanguage').value = (s.language === 'en') ? 'en' : 'zh-CN';
     document.getElementById('setStrictDns').checked = !!s.strictDns;
     document.getElementById('setMinimizeTray').checked = !!s.minimizeToTray;
     const urlInput = document.getElementById('setCheckUrl');
@@ -641,6 +650,7 @@
   }
 
   function renderAll() {
+    if (window.GhostI18n) window.GhostI18n.applyStaticDom();
     renderSidebarAndPill();
     renderTargets();
     renderUpstreams();
@@ -652,6 +662,9 @@
   function applyState(state) {
     if (!state) return;
     appState = state;
+    if (window.GhostI18n && state.settings && state.settings.language) {
+      window.GhostI18n.setLang(state.settings.language);
+    }
     renderAll();
   }
 
@@ -675,7 +688,7 @@
     const upstreams = appState?.upstreams || [];
     const curNodeId = target.nodeId || '';
     const items = [
-      { id: '', label: '跟随全局' },
+      { id: '', label: tr('detail.followGlobal') },
       ...upstreams.map(u => ({ id: u.id, label: `${u.name} (${u.addr})` }))
     ];
     upList.innerHTML = items.map(it => `
@@ -688,11 +701,11 @@
     const dnsList = document.getElementById('ctxSubDnsList');
     const curDns = target.dnsMode || 'dot';
     dnsList.innerHTML = [
-      { mode: 'dot', label: 'DoT (安全防漏)' },
-      { mode: 'system', label: '系统 DNS (直连)' }
+      { mode: 'dot', label: tr('detail.dnsDot') },
+      { mode: 'system', label: tr('modal.target.dnsSystem') }
     ].map(it => `
       <button type="button" class="ctx-sub-item" data-sub-dns="${it.mode}">
-        <span>${it.label}</span>
+        <span>${escapeHtml(it.label)}</span>
         <span class="ctx-check">${it.mode === curDns ? '✓' : ''}</span>
       </button>
     `).join('');
@@ -701,7 +714,7 @@
     const groups = appState?.groups || [];
     grpList.innerHTML = `
       <button type="button" class="ctx-sub-item" data-sub-new-group="1">
-        <span>+ 新建卡片组</span>
+        <span>${escapeHtml(tr('ctx.newGroup'))}</span>
         <span class="ctx-check"></span>
       </button>
       ${groups.map(g => `
@@ -765,7 +778,7 @@
     const res = await rpc(method, { id: renamingEntityId, name });
     if (res.state) applyState(res.state);
     document.getElementById('renameModalBackdrop').classList.add('hidden');
-    showToast(res.ok ? '已重命名' : (res.error || '重命名失败'), !res.ok);
+    showToast(res.ok ? tr('toast.renamed') : (res.error || tr('toast.renameFail')), !res.ok);
   });
 
   document.getElementById('cardContextMenu').addEventListener('click', async e => {
@@ -779,7 +792,7 @@
       hideContextMenu();
       const res = await rpc('targets/update', { id, nodeId });
       if (res.state) applyState(res.state);
-      showToast('已切换该应用的上游节点（下次启动生效）');
+      showToast(tr('toast.swNode'));
       return;
     }
     if (subDns && contextTargetId) {
@@ -788,16 +801,16 @@
       hideContextMenu();
       const res = await rpc('targets/update', { id, dnsMode });
       if (res.state) applyState(res.state);
-      showToast('已切换该应用的 DNS 模式（下次启动生效）');
+      showToast(tr('toast.swDns'));
       return;
     }
     if (subNewGrp && contextTargetId) {
       const id = contextTargetId;
       hideContextMenu();
-      const res = await rpc('groups/create', { name: '新建卡片组', targetIds: [id] });
+      const res = await rpc('groups/create', { name: window.GhostI18n?.getLang() === 'en' ? 'New Group' : '新建卡片组', targetIds: [id] });
       if (res.state) applyState(res.state);
       if (res.ok && res.id) { selectedTargetId = null; selectedTerminalCard = false; selectedGroupId = res.id; renderTargets(); }
-      showToast(res.ok ? '已创建卡片组' : (res.error || '创建失败'), !res.ok);
+      showToast(res.ok ? tr('toast.grpCreated') : (res.error || tr('toast.opFail')), !res.ok);
       return;
     }
     if (subGrp && contextTargetId) {
@@ -806,7 +819,7 @@
       hideContextMenu();
       const res = await rpc('groups/addMember', { groupId, targetId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? '已加入卡片组' : (res.error || '加入失败'), !res.ok);
+      showToast(res.ok ? tr('toast.grpJoined') : (res.error || tr('toast.opFail')), !res.ok);
       return;
     }
 
@@ -819,30 +832,30 @@
     if (action === 'launch') {
       const res = await rpc('targets/launch', { id });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已启动并注入 (PID ${res.pid})` : (res.error || '启动失败'), !res.ok);
+      showToast(res.ok ? tr('toast.launchedPid', { pid: res.pid }) : (res.error || tr('toast.launchFail')), !res.ok);
     } else if (action === 'inject') {
       const res = await rpc('targets/injectRunning', { id });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已注入 ${res.count} 个实例` : (res.error || '未找到可注入实例'), !res.ok);
+      showToast(res.ok ? tr('toast.injectedCnt', { n: res.count }) : (res.error || tr('toast.noInjInst')), !res.ok);
     } else if (action === 'pinTop') {
       const res = await rpc('targets/pinTop', { id });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? '已置于最前' : (res.error || '操作失败'), !res.ok);
+      showToast(res.ok ? tr('toast.pinned') : (res.error || tr('toast.opFail')), !res.ok);
     } else if (action === 'rename') {
       const t = (appState?.targets || []).find(x => x.id === id);
-      if (t) openRenameModal('target', t.id, '重命名应用', t.path, t.name);
+      if (t) openRenameModal('target', t.id, tr('modal.rename.titleApp'), t.path, t.name);
     } else if (action === 'edit') {
       const t = (appState?.targets || []).find(x => x.id === id);
       if (t) openTargetModal(t, t);
     } else if (action === 'stop') {
       const res = await rpc('targets/stop', { id });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已终止 ${res.killed} 个实例` : '当前没有运行中的实例', !res.ok);
+      showToast(res.ok ? tr('toast.stoppedCnt', { n: res.killed }) : tr('toast.noRunInst'), !res.ok);
     } else if (action === 'remove') {
       const res = await rpc('targets/remove', { id });
       if (selectedTargetId === id) selectedTargetId = null;
       if (res.state) applyState(res.state);
-      showToast('已移除托管应用');
+      showToast(tr('toast.removedApp'));
     }
   });
 
@@ -856,19 +869,19 @@
     if (action === 'launchAll') {
       const res = await rpc('groups/launchAll', { id });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已批量启动并注入 ${res.launched} 个应用` : (res.error || '启动失败'), !res.ok);
+      showToast(res.ok ? tr('toast.grpLaunched', { n: res.launched }) : (res.error || tr('toast.launchFail')), !res.ok);
     } else if (action === 'stopAll') {
       const res = await rpc('groups/stopAll', { id });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已终止 ${res.killed} 个进程` : '当前没有运行中的组进程', !res.ok);
+      showToast(res.ok ? tr('toast.grpStopped', { n: res.killed }) : tr('toast.grpNoRun'), !res.ok);
     } else if (action === 'rename') {
       const g = (appState?.groups || []).find(x => x.id === id);
-      if (g) openRenameModal('group', g.id, '重命名卡片组', `包含 ${(g.targetIds || []).length} 个应用`, g.name);
+      if (g) openRenameModal('group', g.id, tr('modal.rename.titleGrp'), tr('detail.grpPath', { m: (g.targetIds || []).length }), g.name);
     } else if (action === 'dissolve') {
       const res = await rpc('groups/dissolve', { id });
       if (selectedGroupId === id) selectedGroupId = null;
       if (res.state) applyState(res.state);
-      showToast('已解散卡片组');
+      showToast(tr('toast.grpDissolved'));
     }
   });
 
@@ -885,7 +898,7 @@
     const count = (res && res.ok) ? (res.count || 0) : 0;
     if (count > 0) {
       document.getElementById('targetRunningWarnText').textContent =
-        `▲ 目标程序当前已在后台运行 (${count} 个实例)，需关闭后才能启动代理`;
+        tr('modal.target.runningWarn', { n: count });
       warnEl.classList.remove('hidden');
       launchBtn.disabled = true;
     } else {
@@ -898,14 +911,14 @@
     editingTargetId = existingTarget ? existingTarget.id : null;
     pendingNewTargetPath = existingTarget ? existingTarget.path : (item.path || '');
 
-    document.getElementById('targetModalTitle').textContent = existingTarget ? '编辑应用配置' : '配置新程序';
+    document.getElementById('targetModalTitle').textContent = tr(existingTarget ? 'modal.target.titleEdit' : 'modal.target.titleNew');
     document.getElementById('targetModalPath').textContent = pendingNewTargetPath;
     document.getElementById('targetNameInput').value = existingTarget ? existingTarget.name : (item.name || '');
     document.getElementById('targetArgsInput').value = existingTarget ? (existingTarget.args || '') : (item.args || '');
 
     const sel = document.getElementById('targetNodeSelect');
     const upstreams = appState?.upstreams || [];
-    sel.innerHTML = `<option value="">跟随全局当前节点</option>` +
+    sel.innerHTML = `<option value="">${escapeHtml(tr('modal.target.nodeGlobal'))}</option>` +
       upstreams.map(u => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)} (${escapeHtml(u.addr)})</option>`).join('');
     sel.value = existingTarget ? (existingTarget.nodeId || '') : '';
 
@@ -946,11 +959,11 @@
 
     if (res.state) applyState(res.state);
     if (!res.ok) {
-      showToast(res.error || '操作失败', true);
+      showToast(res.error || tr('toast.opFail'), true);
       return;
     }
     closeTargetModal();
-    showToast(launchNow ? '已启动并注入目标应用' : '应用配置已保存');
+    showToast(tr(launchNow ? 'toast.savedLaunch' : 'toast.savedApp'));
   }
 
   // ---- Task Manager Modal ----
@@ -1021,15 +1034,15 @@
 
     taskAppGroups = groups.slice(0, 180);
     if (taskAppGroups.length === 0) {
-      listEl.innerHTML = '<div class="empty-box" style="padding:24px;">没有匹配的运行中进程</div>';
+      listEl.innerHTML = `<div class="empty-box" style="padding:24px;">${escapeHtml(tr('modal.task.empty'))}</div>`;
       return;
     }
 
     listEl.innerHTML = taskAppGroups.map((g, idx) => {
       const injCnt = g.injectedPids.length;
       const storeBadge = g.isWinStore ? '<span class="task-badge-store">WinStore</span>' : '';
-      const injBadge = injCnt > 0 ? `<span class="badge badge-green">已代理 (${injCnt})</span>` : '';
-      const cntBadge = g.pids.length > 1 ? `<span class="upstream-mini-tag">${g.pids.length} 个实例</span>` : '';
+      const injBadge = injCnt > 0 ? `<span class="badge badge-green">${escapeHtml(tr('modal.task.proxiedCount', { n: injCnt }))}</span>` : '';
+      const cntBadge = g.pids.length > 1 ? `<span class="upstream-mini-tag">${escapeHtml(tr('modal.task.instCount', { n: g.pids.length }))}</span>` : '';
       return `
         <div class="task-app-row">
           <div class="task-app-left">
@@ -1045,8 +1058,8 @@
             </div>
           </div>
           <div class="task-app-ops">
-            ${injCnt > 0 ? `<button class="btn ghost small-btn" data-tm-eject-idx="${idx}">卸载</button>` : ''}
-            <button class="btn primary small-btn" data-tm-select-idx="${idx}">选择代理</button>
+            ${injCnt > 0 ? `<button class="btn ghost small-btn" data-tm-eject-idx="${idx}">${escapeHtml(tr('common.eject'))}</button>` : ''}
+            <button class="btn primary small-btn" data-tm-select-idx="${idx}">${escapeHtml(tr('modal.task.chooseBtn'))}</button>
           </div>
         </div>
       `;
@@ -1056,7 +1069,7 @@
   // ---- Upstream Modal ----
   function openUpstreamModal(existing = null) {
     editingUpstreamId = existing ? existing.id : null;
-    document.getElementById('upModalTitle').textContent = existing ? '编辑节点配置' : '添加新节点';
+    document.getElementById('upModalTitle').textContent = tr(existing ? 'modal.up.titleEdit' : 'modal.up.titleAdd');
     document.getElementById('upNameInput').value = existing ? existing.name : '';
     document.getElementById('upAddrInput').value = existing ? existing.addr : '';
     document.getElementById('upTypeSelect').value = existing ? (existing.type || 'Mixed') : 'Mixed';
@@ -1075,11 +1088,22 @@
     return `${String(it.path).toLowerCase()}|${String(it.args || '').toLowerCase()}`;
   }
 
+  function trDiscoverSource(src) {
+    const map = {
+      '桌面': 'modal.disc.srcDesktop',
+      '公共桌面': 'modal.disc.srcPubDesktop',
+      '开始菜单': 'modal.disc.srcStart',
+      '公共开始菜单': 'modal.disc.srcPubStart',
+      '本地安装': 'modal.disc.srcLocal'
+    };
+    return map[src] ? tr(map[src]) : src;
+  }
+
   function updateDiscoverBatchBtn() {
     const btn = document.getElementById('btnDiscoverAddBatch');
     const n = selectedDiscoverKeys.size;
     btn.disabled = n === 0;
-    btn.textContent = `批量添加所选 (${n})`;
+    btn.textContent = tr('modal.disc.batchAdd', { n });
   }
 
   function getFilteredDiscoveredApps() {
@@ -1097,10 +1121,10 @@
   function renderDiscoverList() {
     const wrap = document.getElementById('discoverListWrap');
     const list = getFilteredDiscoveredApps();
-    document.getElementById('discoverCountNote').textContent = `显示 ${list.length} / 共 ${discoveredApps.length} 个应用`;
+    document.getElementById('discoverCountNote').textContent = tr('modal.disc.countNote', { shown: list.length, total: discoveredApps.length });
 
     if (list.length === 0) {
-      wrap.innerHTML = '<div class="empty-box" style="padding:28px;">没有匹配的应用，可尝试更换关键词或点击右上角「手动浏览...」</div>';
+      wrap.innerHTML = `<div class="empty-box" style="padding:28px;">${escapeHtml(tr('modal.disc.empty'))}</div>`;
       updateDiscoverBatchBtn();
       return;
     }
@@ -1116,16 +1140,16 @@
             <div class="discover-meta">
               <div class="discover-title-row">
                 <span class="discover-name">${escapeHtml(it.name)}</span>
-                <span class="badge badge-gray">${escapeHtml(it.source)}</span>
-                ${it.alreadyAdded ? '<span class="badge badge-green">已托管</span>' : ''}
+                <span class="badge badge-gray">${escapeHtml(trDiscoverSource(it.source))}</span>
+                ${it.alreadyAdded ? `<span class="badge badge-green">${escapeHtml(tr('modal.disc.already'))}</span>` : ''}
               </div>
               <div class="discover-path" title="${escapeHtml(it.path)}">${escapeHtml(it.path)}${it.args ? ' ' + escapeHtml(it.args) : ''}</div>
             </div>
           </div>
           <div class="inline-form">
             ${it.alreadyAdded
-              ? '<span class="muted small">已在列表</span>'
-              : `<button class="btn secondary small-btn" data-disc-config="${escapeHtml(k)}">配置并添加</button>`}
+              ? `<span class="muted small">${escapeHtml(tr('modal.disc.inList'))}</span>`
+              : `<button class="btn secondary small-btn" data-disc-config="${escapeHtml(k)}">${escapeHtml(tr('modal.disc.cfgAdd'))}</button>`}
           </div>
         </div>
       `;
@@ -1136,12 +1160,12 @@
   async function openDiscoverModal() {
     document.getElementById('discoverModalBackdrop').classList.remove('hidden');
     const wrap = document.getElementById('discoverListWrap');
-    wrap.innerHTML = '<div class="empty-box" style="padding:28px;">正在扫描桌面、开始菜单与安装目录...</div>';
+    wrap.innerHTML = `<div class="empty-box" style="padding:28px;">${escapeHtml(tr('modal.disc.scanning'))}</div>`;
     selectedDiscoverKeys.clear();
     updateDiscoverBatchBtn();
     const res = await rpc('targets/scanApps');
     if (!res.ok) {
-      wrap.innerHTML = `<div class="empty-box" style="padding:28px;color:#dc2626;">扫描失败：${escapeHtml(res.error || '')}</div>`;
+      wrap.innerHTML = `<div class="empty-box" style="padding:28px;color:#dc2626;">${escapeHtml(tr('toast.opFail'))}: ${escapeHtml(res.error || '')}</div>`;
       return;
     }
     discoveredApps = res.items || [];
@@ -1199,16 +1223,16 @@
     if (res.state) applyState(res.state);
     if (res.ok) {
       document.getElementById('discoverModalBackdrop').classList.add('hidden');
-      showToast(`已批量添加 ${res.added} 个应用`);
+      showToast(tr('toast.batchAdded', { n: res.added }));
     } else {
-      showToast(res.error || '批量添加失败', true);
+      showToast(res.error || tr('toast.opFail'), true);
     }
   });
 
   // ---- Event Wiring ----
   async function pickTargetFile() {
     const res = await rpc('targets/pickFile');
-    if (!res.ok) { showToast(res.error || '选择文件失败', true); return; }
+    if (!res.ok) { showToast(res.error || tr('toast.opFail'), true); return; }
     if (!res.cancelled && res.item) openTargetModal(res.item);
   }
   document.getElementById('btnPickFile').addEventListener('click', pickTargetFile);
@@ -1247,7 +1271,7 @@
         if (res.ok) okCnt++;
         if (res.state) applyState(res.state);
       }
-      showToast(okCnt > 0 ? `已从 ${okCnt} 个实例卸载` : '卸载失败', okCnt === 0);
+      showToast(okCnt > 0 ? tr('toast.ejectedCnt', { n: okCnt }) : tr('toast.opFail'), okCnt === 0);
       await loadTaskManager();
     }
   });
@@ -1255,13 +1279,13 @@
   document.getElementById('btnOpenCmd').addEventListener('click', async () => {
     const res = await rpc('processes/openTerminal', { powershell: false });
     if (res.state) applyState(res.state);
-    showToast(res.ok ? `已打开代理 CMD (PID ${res.pid})` : (res.error || '打开失败'), !res.ok);
+    showToast(res.ok ? tr('toast.termOpened', { pid: res.pid }) : (res.error || tr('toast.opFail')), !res.ok);
   });
 
   document.getElementById('btnOpenPs').addEventListener('click', async () => {
     const res = await rpc('processes/openTerminal', { powershell: true });
     if (res.state) applyState(res.state);
-    showToast(res.ok ? `已打开代理 PowerShell (PID ${res.pid})` : (res.error || '打开失败'), !res.ok);
+    showToast(res.ok ? tr('toast.termOpened', { pid: res.pid }) : (res.error || tr('toast.opFail')), !res.ok);
   });
 
   function openFloatingMenu(menuEl, x, y) {
@@ -1373,17 +1397,17 @@
       e.stopPropagation();
       const res = await rpc('groups/addMember', { groupId: targetGroup.dataset.groupId, targetId: srcId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? '已加入卡片组' : (res.error || '加入失败'), !res.ok);
+      showToast(res.ok ? tr('toast.joinedGrp') : (res.error || tr('toast.opFail')), !res.ok);
       return;
     }
     const targetCard = e.target.closest('[data-target-id]');
     if (targetCard && targetCard.dataset.targetId !== srcId) {
       e.preventDefault();
       e.stopPropagation();
-      const res = await rpc('groups/create', { name: '新建卡片组', targetIds: [targetCard.dataset.targetId, srcId] });
+      const res = await rpc('groups/create', { name: window.GhostI18n?.getLang() === 'en' ? 'New Group' : '新建卡片组', targetIds: [targetCard.dataset.targetId, srcId] });
       if (res.state) applyState(res.state);
       if (res.ok && res.id) { selectedTargetId = null; selectedTerminalCard = false; selectedGroupId = res.id; renderTargets(); }
-      showToast(res.ok ? '已合并为卡片组' : (res.error || '合并失败'), !res.ok);
+      showToast(res.ok ? tr('toast.mergedGrp') : (res.error || tr('toast.opFail')), !res.ok);
     }
   });
   document.getElementById('targetsGrid').addEventListener('dragend', () => {
@@ -1405,12 +1429,12 @@
       const pid = Number(ej.dataset.ejectPid);
       const res = await rpc('processes/eject', { pid });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? '卸载成功' : (res.error || '卸载失败'), !res.ok);
+      showToast(res.ok ? tr('toast.ejectedOk') : (res.error || tr('toast.opFail')), !res.ok);
     } else if (kl) {
       const pid = Number(kl.dataset.killPid);
       const res = await rpc('processes/terminate', { pid });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? '已终止进程' : (res.error || '终止失败'), !res.ok);
+      showToast(res.ok ? tr('toast.killedProc') : (res.error || tr('toast.opFail')), !res.ok);
     }
   });
 
@@ -1428,63 +1452,63 @@
     if (id === 'btnDetailLaunch' && selectedTargetId) {
       const res = await rpc('targets/launch', { id: selectedTargetId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已启动并注入 (PID ${res.pid})` : (res.error || '启动失败'), !res.ok);
+      showToast(res.ok ? tr('toast.launchedPid', { pid: res.pid }) : (res.error || tr('toast.launchFail')), !res.ok);
     } else if (id === 'btnDetailInjectRunning' && selectedTargetId) {
       const res = await rpc('targets/injectRunning', { id: selectedTargetId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已注入 ${res.count} 个实例` : (res.error || '未找到可注入实例'), !res.ok);
+      showToast(res.ok ? tr('toast.injectedCnt', { n: res.count }) : (res.error || tr('toast.noInjInst')), !res.ok);
     } else if (id === 'btnDetailEdit' && selectedTargetId) {
       const t = (appState?.targets || []).find(x => x.id === selectedTargetId);
       if (t) openTargetModal(t, t);
     } else if (id === 'btnDetailStop' && selectedTargetId) {
       const res = await rpc('targets/stop', { id: selectedTargetId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已终止 ${res.killed} 个实例` : '当前没有运行中的实例', !res.ok);
+      showToast(res.ok ? tr('toast.stoppedCnt', { n: res.killed }) : tr('toast.noRunInst'), !res.ok);
     } else if (id === 'btnDetailRemove' && selectedTargetId) {
       const res = await rpc('targets/remove', { id: selectedTargetId });
       selectedTargetId = null;
       if (res.state) applyState(res.state);
-      showToast('已移除托管应用');
+      showToast(tr('toast.removedApp'));
     } else if (id === 'btnGrpDetailLaunchAll' && selectedGroupId) {
       const res = await rpc('groups/launchAll', { id: selectedGroupId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已批量启动并注入 ${res.launched} 个应用` : (res.error || '启动失败'), !res.ok);
+      showToast(res.ok ? tr('toast.grpLaunched', { n: res.launched }) : (res.error || tr('toast.launchFail')), !res.ok);
     } else if (id === 'btnGrpDetailRename' && selectedGroupId) {
       const g = (appState?.groups || []).find(x => x.id === selectedGroupId);
-      if (g) openRenameModal('group', g.id, '重命名卡片组', `包含 ${(g.targetIds || []).length} 个应用`, g.name);
+      if (g) openRenameModal('group', g.id, tr('modal.rename.titleGrp'), tr('detail.grpPath', { m: (g.targetIds || []).length }), g.name);
     } else if (id === 'btnGrpDetailStopAll' && selectedGroupId) {
       const res = await rpc('groups/stopAll', { id: selectedGroupId });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已终止 ${res.killed} 个进程` : '当前没有运行中的组进程', !res.ok);
+      showToast(res.ok ? tr('toast.grpStopped', { n: res.killed }) : tr('toast.grpNoRun'), !res.ok);
     } else if (id === 'btnGrpDetailDissolve' && selectedGroupId) {
       const res = await rpc('groups/dissolve', { id: selectedGroupId });
       selectedGroupId = null;
       if (res.state) applyState(res.state);
-      showToast('已解散卡片组');
+      showToast(tr('toast.grpDissolved'));
     } else if (id === 'btnTermOpenCmd') {
       const res = await rpc('processes/openTerminal', { powershell: false });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已打开代理 CMD (PID ${res.pid})` : (res.error || '打开失败'), !res.ok);
+      showToast(res.ok ? tr('toast.termOpened', { pid: res.pid }) : (res.error || tr('toast.opFail')), !res.ok);
     } else if (id === 'btnTermOpenPs') {
       const res = await rpc('processes/openTerminal', { powershell: true });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已打开代理 PowerShell (PID ${res.pid})` : (res.error || '打开失败'), !res.ok);
+      showToast(res.ok ? tr('toast.termOpened', { pid: res.pid }) : (res.error || tr('toast.opFail')), !res.ok);
     } else if (id === 'btnTermStopAll') {
       const res = await rpc('terminals/stopAll');
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已终止 ${res.killed} 个终端` : '当前没有运行中的代理终端', !res.ok);
+      showToast(res.ok ? tr('toast.termStopped', { n: res.killed }) : tr('toast.termNone'), !res.ok);
     } else if (btn.dataset.grpLaunchOne) {
       const res = await rpc('targets/launch', { id: btn.dataset.grpLaunchOne });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? `已启动并注入 (PID ${res.pid})` : (res.error || '启动失败'), !res.ok);
+      showToast(res.ok ? tr('toast.launchedPid', { pid: res.pid }) : (res.error || tr('toast.launchFail')), !res.ok);
     } else if (btn.dataset.grpRemoveOne && selectedGroupId) {
       const res = await rpc('groups/removeMember', { groupId: selectedGroupId, targetId: btn.dataset.grpRemoveOne });
       if (res.state) applyState(res.state);
-      showToast('已从卡片组移出');
+      showToast(tr('toast.grpRemovedMember'));
     } else if (btn.dataset.killPid) {
       const res = await rpc('processes/terminate', { pid: Number(btn.dataset.killPid) });
       if (res.state) applyState(res.state);
-      showToast(res.ok ? '已终止进程' : (res.error || '终止失败'), !res.ok);
+      showToast(res.ok ? tr('toast.killedProc') : (res.error || tr('toast.opFail')), !res.ok);
     }
   });
 
@@ -1493,7 +1517,7 @@
     if (!selectedTargetId) return;
     const res = await rpc('targets/update', { id: selectedTargetId, ...patch });
     if (res.state) applyState(res.state);
-    showToast(res.ok ? '已更新应用配置' : (res.error || '更新失败'), !res.ok);
+    showToast(res.ok ? tr('toast.cfgUpdated') : (res.error || tr('toast.opFail')), !res.ok);
   }
   document.getElementById('detailTreeSelect').addEventListener('change', e => {
     updateSelectedTargetInline({ autoTree: e.target.value === '1' });
@@ -1518,7 +1542,7 @@
     if (!pendingNewTargetPath) return;
     const res = await rpc('targets/stopByPath', { path: pendingNewTargetPath });
     if (res.state) applyState(res.state);
-    showToast(res.ok ? `已终止 ${res.killed || 0} 个后台实例` : (res.error || '终止失败'), !res.ok);
+    showToast(res.ok ? tr('toast.killedBg', { n: res.killed || 0 }) : (res.error || tr('toast.opFail')), !res.ok);
     await refreshTargetRunningBanner();
   });
 
@@ -1541,9 +1565,9 @@
     if (res.state) applyState(res.state);
     if (res.ok) {
       document.getElementById('upstreamModalBackdrop').classList.add('hidden');
-      showToast('已删除节点');
+      showToast(tr('toast.nodeRemoved'));
     } else {
-      showToast(res.error || '删除失败', true);
+      showToast(res.error || tr('toast.opFail'), true);
     }
   });
   document.getElementById('btnUpSave').addEventListener('click', async () => {
@@ -1553,7 +1577,7 @@
     const username = document.getElementById('upUserInput').value.trim();
     const password = document.getElementById('upPassInput').value;
     const autoCheck = document.getElementById('upAutoCheckSwitch').checked;
-    if (!name || !addr) { showToast('请填写节点名称和代理地址', true); return; }
+    if (!name || !addr) { showToast(tr('toast.needNodeFields'), true); return; }
     const payload = { name, type, addr, username, password, autoCheck };
     const res = editingUpstreamId
       ? await rpc('upstream/update', { id: editingUpstreamId, ...payload })
@@ -1561,43 +1585,43 @@
     if (res.state) applyState(res.state);
     if (res.ok) {
       document.getElementById('upstreamModalBackdrop').classList.add('hidden');
-      showToast('节点已保存');
+      showToast(tr('toast.nodeSaved'));
     } else {
-      showToast(res.error || '保存失败', true);
+      showToast(res.error || tr('toast.opFail'), true);
     }
   });
 
   async function testAllUpstreams() {
-    showToast('正在检测所有节点延迟...');
+    showToast(tr('toast.testingAll'));
     const res = await rpc('upstream/testAll');
     if (res.state) applyState(res.state);
-    showToast('节点延迟检测完成');
+    showToast(tr('toast.testedAll'));
   }
   async function importOfficialConfig() {
     if (!(appState?.features && appState.features.officialImport)) {
-      showToast('当前为通用版，不包含官方配置导入功能', true);
       return;
     }
-    showToast('正在读取官方版配置...');
+    showToast(tr('toast.importReading'));
     const res = await rpc('config/importOfficial', {});
     if (res.state) applyState(res.state);
     if (!res.ok) {
-      showToast(res.error || '导入官方版配置失败', true);
+      showToast(res.error || tr('toast.opFail'), true);
       return;
     }
-    const uAdd = res.upstreamAdded || 0;
-    const uUpd = res.upstreamUpdated || 0;
-    const tAdd = res.targetsAdded || 0;
-    const tUpd = res.targetsUpdated || 0;
-    showToast(`官方配置已导入：节点 +${uAdd}/更新 ${uUpd}，程序 +${tAdd}/更新 ${tUpd}`);
+    showToast(tr('toast.importDone', {
+      ua: res.upstreamAdded || 0,
+      uu: res.upstreamUpdated || 0,
+      ta: res.targetsAdded || 0,
+      tu: res.targetsUpdated || 0
+    }));
   }
   async function runDiagnosticsModal() {
     document.getElementById('diagModalBackdrop').classList.remove('hidden');
     const listEl = document.getElementById('diagResultsList');
-    listEl.innerHTML = '<div class="empty-box" style="padding:20px;">正在执行核心文件、上游代理握手与 DNS 隧道检测...</div>';
+    listEl.innerHTML = `<div class="empty-box" style="padding:20px;">${escapeHtml(tr('modal.diag.running'))}</div>`;
     const res = await rpc('diagnostics/run');
     if (!res.ok) {
-      listEl.innerHTML = `<div class="empty-box" style="padding:20px;color:#dc2626;">检测执行失败：${escapeHtml(res.error || '')}</div>`;
+      listEl.innerHTML = `<div class="empty-box" style="padding:20px;color:#dc2626;">${escapeHtml(tr('toast.opFail'))}: ${escapeHtml(res.error || '')}</div>`;
       return;
     }
     listEl.innerHTML = (res.checks || []).map(c => `
@@ -1609,7 +1633,7 @@
             <div class="diag-detail">${escapeHtml(c.detail)}</div>
           </div>
         </div>
-        <span class="badge ${c.ok ? 'badge-green' : 'badge-red'}">${c.ms > 0 ? `${c.ms}ms` : (c.ok ? '正常' : '异常')}</span>
+        <span class="badge ${c.ok ? 'badge-green' : 'badge-red'}">${c.ms > 0 ? `${c.ms}ms` : escapeHtml(tr(c.ok ? 'modal.diag.ok' : 'modal.diag.fail'))}</span>
       </div>
     `).join('');
   }
@@ -1633,12 +1657,12 @@
       e.stopPropagation();
       const res = await rpc('upstream/use', { id: selectBtn.dataset.upSelect });
       if (res.state) applyState(res.state);
-      showToast('已切换当前上游节点');
+      showToast(tr('toast.nodeSwitched'));
       return;
     }
     if (testBtn) {
       e.stopPropagation();
-      showToast('正在测速...');
+      showToast(tr('toast.testing'));
       const res = await rpc('upstream/test', { id: testBtn.dataset.upTest });
       if (res.state) applyState(res.state);
       return;
@@ -1657,7 +1681,7 @@
       if (u && u.active) return;
       const res = await rpc('upstream/use', { id: card.dataset.upId });
       if (res.state) applyState(res.state);
-      showToast('已切换当前上游节点');
+      showToast(tr('toast.nodeSwitched'));
     }
   });
 
@@ -1678,11 +1702,11 @@
   document.getElementById('btnDnsModalSave').addEventListener('click', async () => {
     const server = document.getElementById('dnsModalIpInput').value.trim();
     const port = Number(document.getElementById('dnsModalPortInput').value) || 53;
-    if (!server) { showToast('请填写 DNS IP', true); return; }
+    if (!server) { showToast(tr('toast.needDnsIp'), true); return; }
     const res = await rpc('dns/update', { server, port });
     if (res.state) applyState(res.state);
     document.getElementById('dnsModalBackdrop').classList.add('hidden');
-    showToast('DNS 服务器配置已保存');
+    showToast(tr('toast.dnsSaved'));
   });
   document.getElementById('btnClearDnsLogs').addEventListener('click', async () => {
     const res = await rpc('dns/clearLogs');
@@ -1704,12 +1728,29 @@
     a.download = `ghost-proxifier-traffic-${Date.now()}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
-    showToast('已导出流量报表 CSV');
+    showToast(tr('toast.csvExported'));
   });
   document.getElementById('logFilterTag').addEventListener('change', renderTrafficPage);
   document.getElementById('logFilterText').addEventListener('input', renderTrafficPage);
 
-  // Settings page
+  // Language & Settings page
+  async function switchLanguage(lang) {
+    const normalized = (lang === 'en') ? 'en' : 'zh-CN';
+    if (window.GhostI18n) window.GhostI18n.setLang(normalized);
+    if (appState) {
+      appState.settings = appState.settings || {};
+      appState.settings.language = normalized;
+    }
+    renderAll();
+    const res = await rpc('settings/update', { language: normalized });
+    if (res.state) applyState(res.state);
+  }
+  document.getElementById('setLanguage').addEventListener('change', e => switchLanguage(e.target.value));
+  document.getElementById('btnToggleLang').addEventListener('click', () => {
+    const next = (window.GhostI18n && window.GhostI18n.getLang() === 'en') ? 'zh-CN' : 'en';
+    switchLanguage(next);
+  });
+
   document.getElementById('setStrictDns').addEventListener('change', async e => {
     const res = await rpc('settings/update', { strictDns: e.target.checked });
     if (res.state) applyState(res.state);
@@ -1730,14 +1771,14 @@
     const url = document.getElementById('setCheckUrl').value.trim();
     const res = await rpc('settings/update', { checkUrl: url });
     if (res.state) applyState(res.state);
-    showToast('检测地址已保存');
+    showToast(tr('toast.probeSaved'));
   });
   document.getElementById('btnResetCheckUrl').addEventListener('click', async () => {
     const url = 'http://www.google.com/generate_204';
     document.getElementById('setCheckUrl').value = url;
     const res = await rpc('settings/update', { checkUrl: url });
     if (res.state) applyState(res.state);
-    showToast('已恢复默认检测地址');
+    showToast(tr('toast.probeReset'));
   });
 
   // Drag & drop support inside WebView2
