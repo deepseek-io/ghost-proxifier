@@ -33,6 +33,16 @@ struct ResolvedShortcut {
     std::wstring workDir;
 };
 
+struct DiscoveredAppItem {
+    std::string name;
+    std::string path;
+    std::string args;
+    std::string source;
+    std::string icon;
+};
+
+std::vector<DiscoveredAppItem> ScanInstalledApps();
+
 std::wstring Utf8ToWide(const std::string& s);
 std::string WideToUtf8(const std::wstring& w);
 std::wstring GetExeDirectory();

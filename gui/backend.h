@@ -37,6 +37,12 @@ struct TargetApp {
     bool autoTree = true;
 };
 
+struct CardGroup {
+    std::string id;
+    std::string name;
+    std::vector<std::string> targetIds;
+};
+
 struct DnsSettings {
     bool enabled = true;        // true = dot (proxy tunnel), false = system
     std::string server = "8.8.8.8";
@@ -122,6 +128,8 @@ private:
     DnsSettings m_dns;
     std::vector<UpstreamNode> m_upstreams;
     std::vector<TargetApp> m_targets;
+    std::vector<CardGroup> m_groups;
+    std::vector<DWORD> m_terminalPids;
     AppSettings m_settings;
 
     std::map<DWORD, ProcessLiveStats> m_liveStats;

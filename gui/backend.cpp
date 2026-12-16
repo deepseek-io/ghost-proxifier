@@ -131,6 +131,24 @@ void Backend::LoadConfig() {
         }
     }
 
+    m_groups.clear();
+    if (cfg.contains("groups") && cfg["groups"].is_array()) {
+        for (const auto& g : cfg["groups"]) {
+            if (!g.is_object()) continue;
+            CardGroup grp;
+            grp.id = g.value("id", GenerateShortId("grp"));
+            grp.name = g.value("name", "新建卡片组");
+            if (g.contains("targetIds") && g["targetIds"].is_array()) {
+                for (const auto& tid : g["targetIds"]) {
+                    if (tid.is_string()) grp.targetIds.push_back(tid.get<std::string>());
+                }
+            }
+            if (!grp.targetIds.empty()) {
+                m_groups.push_back(std::move(grp));
+            }
+        }
+    }
+
     if (cfg.contains("settings") && cfg["settings"].is_object()) {
         const auto& s = cfg["settings"];
         m_settings.checkUrl = s.value("checkUrl", "http://www.google.com/generate_204");
@@ -179,6 +197,16 @@ void Backend::SaveConfig() {
             });
         }
         cfg["targets"] = std::move(tgtArr);
+
+        json grpArr = json::array();
+        for (const auto& g : m_groups) {
+            grpArr.push_back({
+                {"id", g.id},
+                {"name", g.name},
+                {"targetIds", g.targetIds}
+            });
+        }
+        cfg["groups"] = std::move(grpArr);
 
         cfg["settings"] = {
             {"checkUrl", m_settings.checkUrl},
@@ -816,6 +844,39 @@ json Backend::BuildDashboardState() {
         });
     }
 
+    json grpArr = json::array();
+    for (const auto& g : m_groups) {
+        grpArr.push_back({
+            {"id", g.id},
+            {"name", g.name},
+            {"targetIds", g.targetIds}
+        });
+    }
+
+    // Prune dead terminal PIDs and build live terminals snapshot
+    json termArr = json::array();
+    std::vector<DWORD> aliveTerms;
+    for (DWORD tpid : m_terminalPids) {
+        for (const auto& p : running) {
+            if (p.pid == tpid) {
+                aliveTerms.push_back(tpid);
+                ProcessLiveStats st;
+                auto it = m_liveStats.find(tpid);
+                if (it != m_liveStats.end()) st = it->second;
+                termArr.push_back({
+                    {"pid", p.pid},
+                    {"name", WideToUtf8(p.name)},
+                    {"injected", p.injected},
+                    {"up", st.up},
+                    {"down", st.down},
+                    {"conns", st.conns}
+                });
+                break;
+            }
+        }
+    }
+    m_terminalPids = std::move(aliveTerms);
+
     return {
         {"version", "1.0.0-gui"},
         {"logPort", m_logPort},
@@ -835,6 +896,8 @@ json Backend::BuildDashboardState() {
         {"upstreams", upArr},
         {"activeUpstream", activeNode},
         {"targets", targetsJson},
+        {"groups", grpArr},
+        {"terminals", termArr},
         {"injectedProcesses", injectedProcs},
         {"summary", {
             {"injectedCount", injectedCount},
@@ -902,6 +965,69 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         return { {"ok", true}, {"cancelled", false}, {"item", resolved[0]} };
     }
 
+    if (method == "targets/scanApps") {
+        auto scanned = ScanInstalledApps();
+        std::set<std::string> existingKeys;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& t : m_targets) {
+                existingKeys.insert(ToLowerAscii(t.path) + "|" + ToLowerAscii(t.args));
+            }
+        }
+        json items = json::array();
+        for (const auto& app : scanned) {
+            std::string key = ToLowerAscii(app.path) + "|" + ToLowerAscii(app.args);
+            items.push_back({
+                {"name", app.name},
+                {"path", app.path},
+                {"args", app.args},
+                {"source", app.source},
+                {"icon", app.icon},
+                {"alreadyAdded", existingKeys.find(key) != existingKeys.end()}
+            });
+        }
+        return { {"ok", true}, {"items", items} };
+    }
+
+    if (method == "targets/addBatch") {
+        if (!params.contains("items") || !params["items"].is_array()) {
+            return { {"ok", false}, {"error", "items array is required"} };
+        }
+        int addedCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            std::set<std::string> existingKeys;
+            for (const auto& t : m_targets) {
+                existingKeys.insert(ToLowerAscii(t.path) + "|" + ToLowerAscii(t.args));
+            }
+            for (const auto& raw : params["items"]) {
+                std::string path = raw.value("path", "");
+                if (path.empty()) continue;
+                std::string args = raw.value("args", "");
+                std::string key = ToLowerAscii(path) + "|" + ToLowerAscii(args);
+                if (existingKeys.find(key) != existingKeys.end()) continue;
+
+                TargetApp app;
+                app.id = GenerateShortId("app");
+                app.path = path;
+                app.args = args;
+                app.name = raw.value("name", "");
+                if (app.name.empty()) {
+                    app.name = WideToUtf8(GetFileNameFromPath(Utf8ToWide(path)));
+                }
+                app.nodeId = raw.value("nodeId", "");
+                app.dnsMode = raw.value("dnsMode", m_dns.enabled ? "dot" : "system");
+                app.syncHandshake = raw.value("syncHandshake", false);
+                app.autoTree = raw.value("autoTree", true);
+                existingKeys.insert(key);
+                m_targets.push_back(std::move(app));
+                addedCount++;
+            }
+        }
+        if (addedCount > 0) SaveConfig();
+        return { {"ok", true}, {"added", addedCount}, {"state", BuildDashboardState()} };
+    }
+
     if (method == "targets/add") {
         std::string path = params.value("path", "");
         if (path.empty()) return { {"ok", false}, {"error", "Target path is required"} };
@@ -963,9 +1089,340 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                 std::remove_if(m_targets.begin(), m_targets.end(),
                     [&id](const TargetApp& t) { return t.id == id; }),
                 m_targets.end());
+            for (auto& g : m_groups) {
+                g.targetIds.erase(
+                    std::remove(g.targetIds.begin(), g.targetIds.end(), id),
+                    g.targetIds.end());
+            }
+            m_groups.erase(
+                std::remove_if(m_groups.begin(), m_groups.end(),
+                    [](const CardGroup& g) { return g.targetIds.empty(); }),
+                m_groups.end());
         }
         SaveConfig();
         return { {"ok", true}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/create") {
+        std::string name = params.value("name", "新建卡片组");
+        std::vector<std::string> ids;
+        if (params.contains("targetIds") && params["targetIds"].is_array()) {
+            for (const auto& tid : params["targetIds"]) {
+                if (tid.is_string()) ids.push_back(tid.get<std::string>());
+            }
+        }
+        if (ids.empty()) return { {"ok", false}, {"error", "targetIds cannot be empty"} };
+
+        std::string newId = GenerateShortId("grp");
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& g : m_groups) {
+                for (const auto& tid : ids) {
+                    g.targetIds.erase(
+                        std::remove(g.targetIds.begin(), g.targetIds.end(), tid),
+                        g.targetIds.end());
+                }
+            }
+            m_groups.erase(
+                std::remove_if(m_groups.begin(), m_groups.end(),
+                    [](const CardGroup& g) { return g.targetIds.empty(); }),
+                m_groups.end());
+
+            CardGroup grp;
+            grp.id = newId;
+            grp.name = name;
+            grp.targetIds = std::move(ids);
+            m_groups.push_back(std::move(grp));
+        }
+        SaveConfig();
+        return { {"ok", true}, {"id", newId}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/addMember") {
+        std::string groupId = params.value("groupId", "");
+        std::string targetId = params.value("targetId", "");
+        if (groupId.empty() || targetId.empty()) {
+            return { {"ok", false}, {"error", "groupId and targetId are required"} };
+        }
+        bool added = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& g : m_groups) {
+                g.targetIds.erase(
+                    std::remove(g.targetIds.begin(), g.targetIds.end(), targetId),
+                    g.targetIds.end());
+            }
+            for (auto& g : m_groups) {
+                if (g.id == groupId) {
+                    g.targetIds.push_back(targetId);
+                    added = true;
+                    break;
+                }
+            }
+            m_groups.erase(
+                std::remove_if(m_groups.begin(), m_groups.end(),
+                    [](const CardGroup& g) { return g.targetIds.empty(); }),
+                m_groups.end());
+        }
+        if (!added) return { {"ok", false}, {"error", "Group not found"} };
+        SaveConfig();
+        return { {"ok", true}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/removeMember") {
+        std::string groupId = params.value("groupId", "");
+        std::string targetId = params.value("targetId", "");
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& g : m_groups) {
+                if (g.id == groupId) {
+                    g.targetIds.erase(
+                        std::remove(g.targetIds.begin(), g.targetIds.end(), targetId),
+                        g.targetIds.end());
+                    break;
+                }
+            }
+            m_groups.erase(
+                std::remove_if(m_groups.begin(), m_groups.end(),
+                    [](const CardGroup& g) { return g.targetIds.empty(); }),
+                m_groups.end());
+        }
+        SaveConfig();
+        return { {"ok", true}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/rename") {
+        std::string id = params.value("id", "");
+        std::string name = params.value("name", "");
+        if (name.empty()) return { {"ok", false}, {"error", "Name is required"} };
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& g : m_groups) {
+                if (g.id == id) { g.name = name; found = true; break; }
+            }
+        }
+        if (!found) return { {"ok", false}, {"error", "Group not found"} };
+        SaveConfig();
+        return { {"ok", true}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/dissolve") {
+        std::string id = params.value("id", "");
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_groups.erase(
+                std::remove_if(m_groups.begin(), m_groups.end(),
+                    [&id](const CardGroup& g) { return g.id == id; }),
+                m_groups.end());
+        }
+        SaveConfig();
+        return { {"ok", true}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/launchAll") {
+        std::string id = params.value("id", "");
+        std::vector<std::string> memberIds;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& g : m_groups) {
+                if (g.id == id) { memberIds = g.targetIds; break; }
+            }
+        }
+        if (memberIds.empty()) return { {"ok", false}, {"error", "Group not found or empty"} };
+        int launched = 0;
+        std::string lastErr;
+        for (const auto& tid : memberIds) {
+            json r = HandleRpc("targets/launch", { {"id", tid} });
+            if (r.value("ok", false)) launched++;
+            else lastErr = r.value("error", "");
+        }
+        return { {"ok", launched > 0}, {"launched", launched}, {"error", lastErr}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "groups/stopAll") {
+        std::string id = params.value("id", "");
+        std::vector<std::string> memberIds;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& g : m_groups) {
+                if (g.id == id) { memberIds = g.targetIds; break; }
+            }
+        }
+        int killed = 0;
+        for (const auto& tid : memberIds) {
+            json r = HandleRpc("targets/stop", { {"id", tid} });
+            killed += r.value("killed", 0);
+        }
+        return { {"ok", killed > 0}, {"killed", killed}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "terminals/stopAll") {
+        std::vector<DWORD> pids;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            pids = m_terminalPids;
+        }
+        int killed = 0;
+        std::string err;
+        for (DWORD p : pids) {
+            if (TerminateProcessByPid(p, err)) killed++;
+        }
+        return { {"ok", killed > 0}, {"killed", killed}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "targets/pinTop") {
+        std::string id = params.value("id", "");
+        bool moved = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (size_t i = 0; i < m_targets.size(); ++i) {
+                if (m_targets[i].id == id) {
+                    if (i > 0) {
+                        TargetApp item = std::move(m_targets[i]);
+                        m_targets.erase(m_targets.begin() + i);
+                        m_targets.insert(m_targets.begin(), std::move(item));
+                    }
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        if (!moved) return { {"ok", false}, {"error", "Target not found"} };
+        SaveConfig();
+        return { {"ok", true}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "diagnostics/run") {
+        json checks = json::array();
+        std::wstring exeDir = GetExeDirectory();
+
+        // 1. Core binaries check
+        const wchar_t* reqFiles[] = {
+            L"ghost_core_x64.dll",
+            L"ghost_core_x86.dll",
+            L"ghost_launcher_x64.exe",
+            L"ghost_launcher_x86.exe"
+        };
+        std::vector<std::string> missing;
+        for (const wchar_t* fn : reqFiles) {
+            if (GetFileAttributesW((exeDir + fn).c_str()) == INVALID_FILE_ATTRIBUTES) {
+                missing.push_back(WideToUtf8(fn));
+            }
+        }
+        std::string missingMsg;
+        for (size_t i = 0; i < missing.size(); ++i) {
+            if (i > 0) missingMsg += ", ";
+            missingMsg += missing[i];
+        }
+        checks.push_back({
+            {"name", "核心注入组件完整性"},
+            {"ok", missing.empty()},
+            {"ms", 0},
+            {"detail", missing.empty() ? "x64 / x86 核心 DLL 与 Launcher 均已就绪" : ("缺失文件: " + missingMsg)}
+        });
+
+        // Resolve active upstream & DNS settings
+        std::string nodeName;
+        std::string addr = ResolveActiveUpstreamAddr("", nodeName);
+        std::string checkUrl;
+        std::string dnsServer;
+        int dnsPort = 53;
+        bool dnsEnabled = true;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            checkUrl = m_settings.checkUrl;
+            dnsServer = m_dns.server;
+            dnsPort = m_dns.port;
+            dnsEnabled = m_dns.enabled;
+        }
+
+        // 2. Upstream TCP connect check
+        int tcpLat = TestSingleUpstream(addr, "");
+        checks.push_back({
+            {"name", "上游代理 TCP 端口连通 (" + nodeName + ")"},
+            {"ok", tcpLat >= 0},
+            {"ms", tcpLat >= 0 ? tcpLat : 0},
+            {"detail", tcpLat >= 0 ? ("已连接 " + addr) : ("无法连接 " + addr + "，请确认代理客户端已启动")}
+        });
+
+        // 3. Upstream HTTP proxy check
+        int httpLat = (tcpLat >= 0) ? TestSingleUpstream(addr, checkUrl) : -2;
+        checks.push_back({
+            {"name", "上游 HTTP 代理转发测试"},
+            {"ok", httpLat >= 0},
+            {"ms", httpLat >= 0 ? httpLat : 0},
+            {"detail", httpLat >= 0 ? ("通过 " + addr + " 请求检测地址成功") : ("经由 " + addr + " 请求检测地址超时或无响应")}
+        });
+
+        // 4. Proxy DNS-over-TCP tunnel check (HTTP CONNECT to dnsServer:dnsPort)
+        bool dnsOk = false;
+        int dnsMs = 0;
+        std::string dnsDetail;
+        if (!dnsEnabled) {
+            dnsOk = true;
+            dnsDetail = "当前配置为系统直连 DNS（未开启代理隧道解析）";
+        } else if (tcpLat < 0) {
+            dnsDetail = "上游代理未连通，跳过 DNS 隧道测试";
+        } else {
+            size_t colon = addr.rfind(':');
+            std::string ip = (colon != std::string::npos) ? addr.substr(0, colon) : "";
+            int port = (colon != std::string::npos) ? atoi(addr.substr(colon + 1).c_str()) : 0;
+            SOCKET ds = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (ds != INVALID_SOCKET) {
+                DWORD timeoutMs = 3000;
+                setsockopt(ds, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+                setsockopt(ds, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+                sockaddr_in sa = {};
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons((u_short)port);
+                ULONGLONG t0 = GetTickCount64();
+                if (inet_pton(AF_INET, ip.c_str(), &sa.sin_addr) == 1 &&
+                    connect(ds, (sockaddr*)&sa, sizeof(sa)) == 0) {
+                    std::string connectReq = "CONNECT " + dnsServer + ":" + std::to_string(dnsPort) +
+                        " HTTP/1.1\r\nHost: " + dnsServer + ":" + std::to_string(dnsPort) + "\r\n\r\n";
+                    send(ds, connectReq.c_str(), (int)connectReq.size(), 0);
+                    char hbuf[512] = {};
+                    int hn = recv(ds, hbuf, sizeof(hbuf) - 1, 0);
+                    if (hn > 0 && std::string(hbuf, hn).find(" 200 ") != std::string::npos) {
+                        // Send minimal TCP DNS A query for www.google.com
+                        const unsigned char dnsPkt[] = {
+                            0x00, 0x20, // TCP length = 32
+                            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                            0x03, 'w', 'w', 'w',
+                            0x06, 'g', 'o', 'o', 'g', 'l', 'e',
+                            0x03, 'c', 'o', 'm', 0x00,
+                            0x00, 0x01, 0x00, 0x01
+                        };
+                        send(ds, (const char*)dnsPkt, sizeof(dnsPkt), 0);
+                        unsigned char rbuf[512] = {};
+                        int rn = recv(ds, (char*)rbuf, sizeof(rbuf), 0);
+                        dnsMs = (int)(GetTickCount64() - t0);
+                        if (rn >= 14) {
+                            int ansCount = (rbuf[8] << 8) | rbuf[9];
+                            dnsOk = true;
+                            dnsDetail = "通过 " + dnsServer + ":" + std::to_string(dnsPort) +
+                                " 隧道解析成功（返回 " + std::to_string(ansCount) + " 条记录）";
+                        } else {
+                            dnsDetail = "CONNECT 已建连，但远程 DNS 无响应";
+                        }
+                    } else {
+                        dnsDetail = "上游代理拒绝 CONNECT " + dnsServer + ":" + std::to_string(dnsPort);
+                    }
+                } else {
+                    dnsDetail = "连接上游代理失败";
+                }
+                closesocket(ds);
+            }
+        }
+        checks.push_back({
+            {"name", "代理 DNS 隧道解析测试"},
+            {"ok", dnsOk},
+            {"ms", dnsMs},
+            {"detail", dnsDetail}
+        });
+
+        return { {"ok", true}, {"checks", checks} };
     }
 
     if (method == "targets/launch") {
@@ -1172,6 +1629,10 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         std::string err;
         bool ok = LaunchProxyTerminal(usePs, lcfg, pid, err);
         if (ok) {
+            if (pid > 0) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_terminalPids.push_back(pid);
+            }
             AppendLogLine(std::string("[Terminal] Opened proxy ") + (usePs ? "PowerShell" : "CMD") + " (PID " + std::to_string(pid) + ")");
         }
         return { {"ok", ok}, {"pid", pid}, {"error", err}, {"state", BuildDashboardState()} };

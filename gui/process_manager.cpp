@@ -434,9 +434,13 @@ bool TerminateProcessByPid(DWORD pid, std::string& outError) {
 
 ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath) {
     ResolvedShortcut res;
+    HRESULT coHr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     IShellLinkW* psl = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&psl);
-    if (FAILED(hr) || !psl) return res;
+    if (FAILED(hr) || !psl) {
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return res;
+    }
 
     IPersistFile* ppf = nullptr;
     hr = psl->QueryInterface(IID_IPersistFile, (void**)&ppf);
@@ -457,7 +461,129 @@ ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath) {
         ppf->Release();
     }
     psl->Release();
+    if (SUCCEEDED(coHr)) CoUninitialize();
     return res;
+}
+
+static bool IsNoisyExecutableName(const std::wstring& lowerName) {
+    const wchar_t* kNoise[] = {
+        L"unins", L"uninstall", L"setup", L"update", L"updater",
+        L"crashpad", L"crashreporter", L"squirrel", L"elevate",
+        L"helper", L"maintenanceservice", L"createdump", L"vc_redist"
+    };
+    for (const wchar_t* kw : kNoise) {
+        if (lowerName.find(kw) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static bool EndsWithCaseInsensitive(const std::wstring& s, const std::wstring& suffix) {
+    if (s.size() < suffix.size()) return false;
+    std::wstring tail = ToLowerWide(s.substr(s.size() - suffix.size()));
+    return tail == suffix;
+}
+
+static std::wstring StripExtension(const std::wstring& name) {
+    size_t dot = name.find_last_of(L'.');
+    return (dot != std::wstring::npos) ? name.substr(0, dot) : name;
+}
+
+static void ScanDirectoryForApps(
+    const std::wstring& dir,
+    const std::string& sourceLabel,
+    int maxDepth,
+    bool scanExeDirectly,
+    std::vector<DiscoveredAppItem>& out,
+    std::map<std::wstring, size_t>& dedupIndex) {
+    if (dir.empty() || maxDepth < 0 || out.size() >= 180) return;
+
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        std::wstring fileName(fd.cFileName);
+        if (fileName == L"." || fileName == L"..") continue;
+        std::wstring fullPath = dir + L"\\" + fileName;
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (maxDepth > 0) {
+                ScanDirectoryForApps(fullPath, sourceLabel, maxDepth - 1, scanExeDirectly, out, dedupIndex);
+            }
+            continue;
+        }
+
+        std::wstring targetExe;
+        std::wstring targetArgs;
+        std::wstring displayName;
+
+        if (EndsWithCaseInsensitive(fileName, L".lnk")) {
+            ResolvedShortcut rs = ResolveWindowsShortcut(fullPath);
+            if (!rs.ok || !EndsWithCaseInsensitive(rs.targetPath, L".exe")) continue;
+            targetExe = rs.targetPath;
+            targetArgs = rs.args;
+            displayName = StripExtension(fileName);
+        } else if (scanExeDirectly && EndsWithCaseInsensitive(fileName, L".exe")) {
+            targetExe = fullPath;
+            displayName = StripExtension(fileName);
+        } else {
+            continue;
+        }
+
+        DWORD attr = GetFileAttributesW(targetExe.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
+
+        std::wstring exeNameLower = ToLowerWide(GetFileNameFromPath(targetExe));
+        if (IsNoisyExecutableName(exeNameLower) || IsNoisyExecutableName(ToLowerWide(displayName))) {
+            continue;
+        }
+
+        std::wstring dedupKey = ToLowerWide(targetExe) + L"|" + ToLowerWide(targetArgs);
+        if (dedupIndex.find(dedupKey) != dedupIndex.end()) continue;
+
+        DiscoveredAppItem item;
+        item.name = WideToUtf8(displayName);
+        item.path = WideToUtf8(targetExe);
+        item.args = WideToUtf8(targetArgs);
+        item.source = sourceLabel;
+        item.icon = ExtractIconDataUri(targetExe);
+        dedupIndex[dedupKey] = out.size();
+        out.push_back(std::move(item));
+        if (out.size() >= 180) break;
+    } while (FindNextFileW(hFind, &fd));
+
+    FindClose(hFind);
+}
+
+std::vector<DiscoveredAppItem> ScanInstalledApps() {
+    HRESULT coHr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    std::vector<DiscoveredAppItem> out;
+    std::map<std::wstring, size_t> dedupIndex;
+
+    auto getSpecialDir = [](int csidl) -> std::wstring {
+        wchar_t buf[MAX_PATH] = {};
+        if (SUCCEEDED(SHGetFolderPathW(NULL, csidl, NULL, 0, buf))) {
+            return buf;
+        }
+        return L"";
+    };
+
+    ScanDirectoryForApps(getSpecialDir(CSIDL_DESKTOPDIRECTORY), "桌面", 0, false, out, dedupIndex);
+    ScanDirectoryForApps(getSpecialDir(CSIDL_COMMON_DESKTOPDIRECTORY), "公共桌面", 0, false, out, dedupIndex);
+    ScanDirectoryForApps(getSpecialDir(CSIDL_PROGRAMS), "开始菜单", 3, false, out, dedupIndex);
+    ScanDirectoryForApps(getSpecialDir(CSIDL_COMMON_PROGRAMS), "公共开始菜单", 3, false, out, dedupIndex);
+
+    std::wstring localAppData = getSpecialDir(CSIDL_LOCAL_APPDATA);
+    if (!localAppData.empty()) {
+        ScanDirectoryForApps(localAppData + L"\\Programs", "本地安装", 2, true, out, dedupIndex);
+    }
+
+    std::sort(out.begin(), out.end(), [](const DiscoveredAppItem& a, const DiscoveredAppItem& b) {
+        return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return out;
 }
 
 std::wstring ShowOpenTargetFileDialog(HWND owner) {
