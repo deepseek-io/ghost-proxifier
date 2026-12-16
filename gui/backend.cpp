@@ -823,6 +823,8 @@ int Backend::TestSingleUpstream(const UpstreamNode& node, const std::string& che
             }
             return -2;
         }
+        closesocket(s);
+        return -2;
     }
 
     closesocket(s);

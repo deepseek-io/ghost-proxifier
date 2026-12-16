@@ -209,24 +209,24 @@ bool PerformHttpConnect(SOCKET s, const char* ip_str, int port, int family, cons
     }
 
     // Auto-detect if brackets are needed (IPv6 literals only)
-    bool use_brackets = (strchr(final_host, ':') != NULL);
+    bool use_brackets = (strchr(targetHost, ':') != NULL);
     std::string authHeader;
     if (!proxyUser.empty() || !proxyPass.empty()) {
         authHeader = "Proxy-Authorization: Basic " + Base64EncodeCore(proxyUser + ":" + proxyPass) + "\x0d\x0a";
     }
 
     std::string hostPort = use_brackets
-        ? ("[" + std::string(final_host) + "]:" + std::to_string(port))
-        : (std::string(final_host) + ":" + std::to_string(port));
+        ? ("[" + std::string(targetHost) + "]:" + std::to_string(port))
+        : (std::string(targetHost) + ":" + std::to_string(port));
     std::string reqStr = "CONNECT " + hostPort + " HTTP/1.1\x0d\x0a"
         "Host: " + hostPort + "\x0d\x0a"
         "Proxy-Connection: Keep-Alive\x0d\x0a"
         "User-Agent: GhostProxifier/1.0\x0d\x0a" +
         authHeader + "\x0d\x0a";
 
-    NetLog("[Proxy] Handshake Request: %s:%d (via %s:%d)", final_host, port, proxyIP.c_str(), proxyPort);
+    NetLog("[Proxy] Handshake Request: %s:%d (via %s:%d)", targetHost, port, proxyIP.c_str(), proxyPort);
 
-    NetLog("[Proxy] Sending CONNECT %s:%d", final_host, port);
+    NetLog("[Proxy] Sending CONNECT %s:%d", targetHost, port);
     if (!SyncSend(s, reqStr.data(), (int)reqStr.size())) {
         NetLog("[Proxy] Failed to send CONNECT request to proxy (%d)", WSAGetLastError());
         return false;
