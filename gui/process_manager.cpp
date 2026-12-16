@@ -79,6 +79,30 @@ bool IsPidInjected(DWORD pid) {
 
 std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
     std::vector<RunningProcessItem> result;
+
+    struct WinTitleMapCtx {
+        std::map<DWORD, std::wstring> titles;
+    } winCtx;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+        int len = GetWindowTextLengthW(hwnd);
+        if (len <= 0) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0) return TRUE;
+        auto* ctx = reinterpret_cast<WinTitleMapCtx*>(lp);
+        if (ctx->titles.find(pid) == ctx->titles.end()) {
+            std::wstring buf(len + 1, L'\0');
+            int got = GetWindowTextW(hwnd, &buf[0], len + 1);
+            if (got > 0) {
+                buf.resize(got);
+                ctx->titles[pid] = std::move(buf);
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&winCtx));
+
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return result;
 
@@ -93,6 +117,10 @@ std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
             item.pid = pe.th32ProcessID;
             item.parentPid = pe.th32ParentProcessID;
             item.name = pe.szExeFile;
+            auto wtit = winCtx.titles.find(item.pid);
+            if (wtit != winCtx.titles.end()) {
+                item.windowTitle = wtit->second;
+            }
 
             HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
             if (h) {

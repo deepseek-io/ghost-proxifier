@@ -128,23 +128,59 @@
           </div>
 
           <aside class="detail-panel hidden" id="detailPanel">
-            <div class="detail-top-bar">
-              <span class="muted small">应用详情</span>
-              <button class="icon-close-btn" id="btnCloseDetail" title="关闭侧栏">✕</button>
-            </div>
-            <div class="detail-head">
-              <div class="detail-app-icon" id="detailIcon"></div>
-              <div class="detail-meta">
-                <div class="detail-title" id="detailName">-</div>
-                <div class="detail-path" id="detailPath">-</div>
+            <div class="detail-head-row">
+              <div class="detail-head-left">
+                <div class="detail-app-icon" id="detailIcon"></div>
+                <div class="detail-meta">
+                  <div class="detail-title" id="detailName">-</div>
+                  <div class="detail-sub-status" id="detailSubStatus">-</div>
+                </div>
+              </div>
+              <div class="detail-head-ops">
+                <button class="icon-close-btn hidden" id="btnDetailHeaderEdit" title="编辑完整配置">✎</button>
+                <button class="icon-close-btn" id="btnCloseDetail" title="关闭侧栏">✕</button>
               </div>
             </div>
-            <div class="detail-kv">
+            <div class="detail-path-bar" id="detailPath" title="">-</div>
+
+            <div class="detail-interactive-cfg" id="detailInteractiveConfig">
+              <div class="detail-sec-title">⚙ 代理配置</div>
+              <div class="detail-cfg-list">
+                <div class="detail-cfg-card">
+                  <span class="detail-cfg-label">监听模式</span>
+                  <select id="detailTreeSelect" class="detail-pill-select">
+                    <option value="1">智能探测</option>
+                    <option value="0">仅主进程</option>
+                  </select>
+                </div>
+                <div class="detail-cfg-card">
+                  <span class="detail-cfg-label">上游节点</span>
+                  <select id="detailNodeSelect" class="detail-pill-select"></select>
+                </div>
+                <div class="detail-cfg-card">
+                  <span class="detail-cfg-label">DNS 安全</span>
+                  <select id="detailDnsSelect" class="detail-pill-select">
+                    <option value="dot">DoT (安全防漏)</option>
+                    <option value="system">系统 DNS</option>
+                  </select>
+                </div>
+                <div class="detail-cfg-card">
+                  <span class="detail-cfg-label">同步握手</span>
+                  <select id="detailSyncSelect" class="detail-pill-select neutral">
+                    <option value="0">已关闭</option>
+                    <option value="1">已开启</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="detail-kv hidden" id="detailKvReadonly">
               <div class="kv-row"><span>上游节点</span><strong id="detailNode">跟随全局</strong></div>
               <div class="kv-row"><span>DNS 模式</span><strong id="detailDns">DoT (安全防漏)</strong></div>
               <div class="kv-row"><span>同步握手</span><strong id="detailSync">关闭 (Async)</strong></div>
               <div class="kv-row"><span>子进程追踪</span><strong id="detailTree">自动追踪</strong></div>
             </div>
+
             <div class="detail-instances">
               <div class="detail-sub">活动实例 (<span id="detailInstCount">0</span>)</div>
               <div id="detailInstList" class="inst-list"></div>
@@ -618,6 +654,11 @@
         <span>自动追踪并注入后续派生的子进程（适合浏览器、IDE 等多进程应用）</span>
       </label>
 
+      <div class="target-running-warn hidden" id="targetRunningWarn">
+        <div class="target-warn-text" id="targetRunningWarnText">▲ 目标程序当前已在后台运行，需关闭后才能启动代理</div>
+        <button type="button" class="btn danger-solid small-btn" id="btnTargetKillRunning">⏻ 终止后台进程树</button>
+      </div>
+
       <div class="modal-actions">
         <button class="btn ghost" id="btnTargetCancel">取消</button>
         <button class="btn secondary" id="btnTargetSaveOnly">仅保存</button>
@@ -691,31 +732,18 @@
   <div class="modal-backdrop hidden" id="taskModalBackdrop">
     <div class="modal modal-wide">
       <div class="modal-head-row">
-        <h2>任务管理器 - 选择运行中进程</h2>
-        <button class="btn ghost small-btn" id="btnTaskClose">关闭</button>
+        <h2>任务管理器（选择要代理的根进程）</h2>
+        <button class="modal-close-x" id="btnTaskClose" title="关闭">✕</button>
       </div>
       <div class="task-toolbar">
-        <input type="text" id="taskSearchInput" class="input" style="flex: 1;" placeholder="搜索进程名或 PID..." />
+        <input type="text" id="taskSearchInput" class="input" style="flex: 1;" placeholder="搜索进程名称、PID 或路径..." />
         <label class="checkbox-row" style="margin: 0;">
           <input type="checkbox" id="taskInjectedOnly" />
           <span>只看已注入</span>
         </label>
         <button class="btn ghost" id="btnTaskRefresh">刷新</button>
       </div>
-      <div class="task-table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width: 80px;">PID</th>
-              <th>进程名称</th>
-              <th style="width: 65px;">架构</th>
-              <th style="width: 85px;">状态</th>
-              <th style="width: 240px;">操作</th>
-            </tr>
-          </thead>
-          <tbody id="taskTableBody"></tbody>
-        </table>
-      </div>
+      <div class="task-app-list" id="taskAppList"></div>
     </div>
   </div>
 

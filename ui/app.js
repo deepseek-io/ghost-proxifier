@@ -218,14 +218,23 @@
   function renderDetailPanel() {
     const split = document.getElementById('workspaceSplit');
     const panel = document.getElementById('detailPanel');
+    const cfgInteractive = document.getElementById('detailInteractiveConfig');
+    const kvReadonly = document.getElementById('detailKvReadonly');
+    const hdrEditBtn = document.getElementById('btnDetailHeaderEdit');
+    const subStatus = document.getElementById('detailSubStatus');
 
     // Mode 1: Terminal Group Selected
     if (selectedTerminalCard) {
       const terms = appState?.terminals || [];
       panel.classList.remove('hidden');
       split.classList.remove('no-detail');
+      cfgInteractive.classList.add('hidden');
+      kvReadonly.classList.remove('hidden');
+      hdrEditBtn.classList.add('hidden');
       document.getElementById('detailIcon').innerHTML = '&gt;_';
       document.getElementById('detailName').textContent = '代理终端';
+      subStatus.textContent = `${terms.length} 个活跃终端`;
+      subStatus.className = terms.length > 0 ? 'detail-sub-status running' : 'detail-sub-status';
       document.getElementById('detailPath').textContent = `当前由 GUI 拉起并托管的代理终端 (${terms.length} 个)`;
       document.getElementById('detailNode').textContent = appState?.activeUpstream?.name || '跟随全局';
       document.getElementById('detailDns').textContent = appState?.dns?.enabled ? 'DoT (安全防漏)' : '系统 DNS';
@@ -261,8 +270,13 @@
 
       panel.classList.remove('hidden');
       split.classList.remove('no-detail');
+      cfgInteractive.classList.add('hidden');
+      kvReadonly.classList.remove('hidden');
+      hdrEditBtn.classList.add('hidden');
       document.getElementById('detailIcon').innerHTML = '📁';
       document.getElementById('detailName').textContent = grp.name;
+      subStatus.textContent = `${members.length} 个应用 · ${totalInj} 进程`;
+      subStatus.className = totalInj > 0 ? 'detail-sub-status running' : 'detail-sub-status';
       document.getElementById('detailPath').textContent = `卡片组 · 包含 ${members.length} 个应用`;
       document.getElementById('detailNode').textContent = '按各应用配置';
       document.getElementById('detailDns').textContent = '按各应用配置';
@@ -304,19 +318,54 @@
     }
     panel.classList.remove('hidden');
     split.classList.remove('no-detail');
+    cfgInteractive.classList.add('hidden');
+    kvReadonly.classList.add('hidden');
+    cfgInteractive.classList.remove('hidden');
+    hdrEditBtn.classList.remove('hidden');
 
     document.getElementById('detailIcon').innerHTML = renderIconHtml(t.icon, t.name);
     document.getElementById('detailName').textContent = t.name;
-    document.getElementById('detailPath').textContent = t.path + (t.args ? ` ${t.args}` : '');
-
-    const up = (appState.upstreams || []).find(u => u.id === t.nodeId);
-    document.getElementById('detailNode').textContent = up ? up.name : '跟随全局';
-    document.getElementById('detailDns').textContent = t.dnsMode === 'system' ? '系统 DNS' : 'DoT (安全防漏)';
-    document.getElementById('detailSync').textContent = t.syncHandshake ? '开启 (Sync)' : '关闭 (Async)';
-    document.getElementById('detailTree').textContent = t.autoTree ? '自动追踪' : '仅主进程';
+    const fullPathTxt = t.path + (t.args ? ` ${t.args}` : '');
+    const pathBarEl = document.getElementById('detailPath');
+    pathBarEl.textContent = fullPathTxt;
+    pathBarEl.title = fullPathTxt;
 
     const injSet = new Set(t.injectedPids || []);
     const allPids = t.runningPids || [];
+    const exeBase = String(t.path || '').split(/[\\/]/).pop() || t.name;
+    if (injSet.size > 0) {
+      subStatus.textContent = `${exeBase} · 运行中`;
+      subStatus.className = 'detail-sub-status running';
+    } else if (allPids.length > 0) {
+      subStatus.textContent = `${exeBase} · 未注入 (${allPids.length})`;
+      subStatus.className = 'detail-sub-status';
+    } else {
+      subStatus.textContent = `${exeBase} · 未运行`;
+      subStatus.className = 'detail-sub-status';
+    }
+
+    const treeSel = document.getElementById('detailTreeSelect');
+    const nodeSel = document.getElementById('detailNodeSelect');
+    const dnsSel = document.getElementById('detailDnsSelect');
+    const syncSel = document.getElementById('detailSyncSelect');
+
+    if (document.activeElement !== treeSel) treeSel.value = t.autoTree ? '1' : '0';
+    if (document.activeElement !== dnsSel) dnsSel.value = t.dnsMode === 'system' ? 'system' : 'dot';
+    if (document.activeElement !== syncSel) {
+      syncSel.value = t.syncHandshake ? '1' : '0';
+      syncSel.classList.toggle('neutral', !t.syncHandshake);
+    }
+
+    if (document.activeElement !== nodeSel) {
+      const upstreams = appState.upstreams || [];
+      const optsHtml = `<option value="">跟随全局</option>` +
+        upstreams.map(u => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)}</option>`).join('');
+      if (nodeSel.dataset.lastOpts !== optsHtml) {
+        nodeSel.innerHTML = optsHtml;
+        nodeSel.dataset.lastOpts = optsHtml;
+      }
+      nodeSel.value = t.nodeId || '';
+    }
     document.getElementById('detailInstCount').textContent = `${injSet.size} / ${allPids.length}`;
 
     const listEl = document.getElementById('detailInstList');
@@ -372,16 +421,16 @@
     const name = String(node?.name || '').toLowerCase();
     const type = String(node?.type || '').toUpperCase();
     if (name.includes('verge')) {
-      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#efe9fe"/><path d="M9.5 11.5L12 7.5l3.5 3h1l3.5-3 2.5 4c1 1.5 1.5 3 1.5 5 0 4.5-3.6 7.5-8 7.5s-8-3-8-7.5c0-2 .5-3.5 1.5-5z" fill="#8b5cf6"/><circle cx="13" cy="16.5" r="1.3" fill="#fff"/><circle cx="19" cy="16.5" r="1.3" fill="#fff"/><path d="M14.8 19.2c.7.6 1.7.6 2.4 0" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+      return `<img src="icons/clash-verge.png" alt="Clash Verge" />`;
     }
     if (name.includes('clash')) {
-      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#e6edf8"/><path d="M9.5 11.5L12 7.5l3.5 3h1l3.5-3 2.5 4c1 1.5 1.5 3 1.5 5 0 4.5-3.6 7.5-8 7.5s-8-3-8-7.5c0-2 .5-3.5 1.5-5z" fill="#1e293b"/><circle cx="13" cy="16.5" r="1.3" fill="#60a5fa"/><circle cx="19" cy="16.5" r="1.3" fill="#60a5fa"/><path d="M14.8 19.2c.7.6 1.7.6 2.4 0" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+      return `<img src="icons/clash-win.png" alt="Clash" />`;
     }
     if (name.includes('v2ray')) {
-      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#e0f2fe"/><path d="M9 10l7 14 7-14h-3.4L16 17.5 12.4 10H9z" fill="#0284c7"/><circle cx="22.5" cy="9.5" r="2" fill="#38bdf8"/></svg>`;
+      return `<img src="icons/v2rayn.png" alt="v2rayN" />`;
     }
     if (name.includes('neko')) {
-      return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#eef2ff"/><rect x="8.5" y="10" width="15" height="13" rx="4" fill="#4f46e5"/><path d="M10.5 10.5L12 7l3 3M21.5 10.5L20 7l-3 3" stroke="#4f46e5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="13.5" cy="16" r="1.2" fill="#fff"/><circle cx="18.5" cy="16" r="1.2" fill="#fff"/></svg>`;
+      return `<img src="icons/nekobox.png" alt="NekoBox" />`;
     }
     if (type === 'SOCKS5') {
       return `<svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#e8effd"/><path d="M16 7l7 3v5.5c0 4.4-3 8.1-7 9.5-4-1.4-7-5.1-7-9.5V10l7-3z" fill="#0f54c7" fill-opacity=".16" stroke="#0f54c7" stroke-width="1.8"/><path d="M13 16l2 2 4-4" stroke="#0f54c7" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -824,6 +873,27 @@
   });
 
   // ---- Modals ----
+  async function refreshTargetRunningBanner() {
+    const warnEl = document.getElementById('targetRunningWarn');
+    const launchBtn = document.getElementById('btnTargetSaveLaunch');
+    if (editingTargetId || !pendingNewTargetPath) {
+      warnEl.classList.add('hidden');
+      launchBtn.disabled = false;
+      return;
+    }
+    const res = await rpc('targets/checkRunning', { path: pendingNewTargetPath });
+    const count = (res && res.ok) ? (res.count || 0) : 0;
+    if (count > 0) {
+      document.getElementById('targetRunningWarnText').textContent =
+        `▲ 目标程序当前已在后台运行 (${count} 个实例)，需关闭后才能启动代理`;
+      warnEl.classList.remove('hidden');
+      launchBtn.disabled = true;
+    } else {
+      warnEl.classList.add('hidden');
+      launchBtn.disabled = false;
+    }
+  }
+
   function openTargetModal(item, existingTarget = null) {
     editingTargetId = existingTarget ? existingTarget.id : null;
     pendingNewTargetPath = existingTarget ? existingTarget.path : (item.path || '');
@@ -843,7 +913,10 @@
     document.getElementById('targetSyncSelect').value = (existingTarget && existingTarget.syncHandshake) ? '1' : '0';
     document.getElementById('targetTreeCheck').checked = existingTarget ? !!existingTarget.autoTree : true;
 
+    document.getElementById('targetRunningWarn').classList.add('hidden');
+    document.getElementById('btnTargetSaveLaunch').disabled = false;
     document.getElementById('targetModalBackdrop').classList.remove('hidden');
+    refreshTargetRunningBanner();
   }
 
   function closeTargetModal() {
@@ -881,40 +954,103 @@
   }
 
   // ---- Task Manager Modal ----
+  let taskAppGroups = [];
+
   async function loadTaskManager() {
     const injectedOnly = document.getElementById('taskInjectedOnly').checked;
     const res = await rpc('processes/list', { injectedOnly });
     if (res.ok) {
       taskProcesses = res.data || [];
-      renderTaskTable();
+      renderTaskList();
     }
   }
 
-  function renderTaskTable() {
+  function renderTaskList() {
     const q = document.getElementById('taskSearchInput').value.trim().toLowerCase();
-    const body = document.getElementById('taskTableBody');
-    const list = taskProcesses.filter(p => {
-      if (!q) return true;
-      return String(p.name).toLowerCase().includes(q) || String(p.pid).includes(q);
-    });
-    list.sort((a, b) => (b.injected - a.injected) || a.name.localeCompare(b.name));
+    const listEl = document.getElementById('taskAppList');
+    const groupMap = new Map();
 
-    body.innerHTML = list.slice(0, 200).map(p => `
-      <tr>
-        <td>${p.pid}</td>
-        <td title="${escapeHtml(p.path)}"><strong>${escapeHtml(p.name)}</strong></td>
-        <td class="muted">${escapeHtml(p.arch)}</td>
-        <td><span class="badge ${p.injected ? 'badge-green' : 'badge-gray'}">${p.injected ? '已代理' : '直连'}</span></td>
-        <td>
-          <div class="inline-form">
-            ${p.injected
-              ? `<button class="btn ghost small-btn" data-tm-eject="${p.pid}">卸载</button>`
-              : `<button class="btn primary small-btn" data-tm-inject="${p.pid}">注入</button>
-                 <button class="btn secondary small-btn" data-tm-tree="${p.pid}">含子进程</button>`}
+    for (const p of taskProcesses) {
+      const exeName = String(p.name || '').trim();
+      if (!exeName || exeName.toLowerCase() === 'ghost-proxifier-gui.exe') continue;
+      const fullPath = String(p.path || '').trim();
+      const key = (fullPath || exeName).toLowerCase();
+      let g = groupMap.get(key);
+      if (!g) {
+        g = {
+          key,
+          exeName,
+          path: fullPath || exeName,
+          displayName: exeName.replace(/\.exe$/i, ''),
+          windowTitle: '',
+          mainPid: p.pid,
+          pids: [],
+          injectedPids: [],
+          arch: p.arch || 'x64',
+          icon: p.icon || '',
+          isWinStore: fullPath.toLowerCase().includes('\\windowsapps\\')
+        };
+        groupMap.set(key, g);
+      }
+      g.pids.push(p.pid);
+      if (p.injected) g.injectedPids.push(p.pid);
+      if (!g.icon && p.icon) g.icon = p.icon;
+      const wt = String(p.windowTitle || '').trim();
+      if (wt && (!g.windowTitle || wt.length > g.windowTitle.length)) {
+        g.windowTitle = wt;
+        g.displayName = wt;
+        g.mainPid = p.pid;
+      }
+    }
+
+    let groups = Array.from(groupMap.values()).filter(g => {
+      if (!q) return true;
+      return g.displayName.toLowerCase().includes(q) ||
+        g.exeName.toLowerCase().includes(q) ||
+        g.path.toLowerCase().includes(q) ||
+        g.pids.some(pid => String(pid).includes(q));
+    });
+
+    groups.sort((a, b) => {
+      const injDiff = (b.injectedPids.length > 0 ? 1 : 0) - (a.injectedPids.length > 0 ? 1 : 0);
+      if (injDiff !== 0) return injDiff;
+      const winDiff = (b.windowTitle ? 1 : 0) - (a.windowTitle ? 1 : 0);
+      if (winDiff !== 0) return winDiff;
+      return a.displayName.localeCompare(b.displayName);
+    });
+
+    taskAppGroups = groups.slice(0, 180);
+    if (taskAppGroups.length === 0) {
+      listEl.innerHTML = '<div class="empty-box" style="padding:24px;">没有匹配的运行中进程</div>';
+      return;
+    }
+
+    listEl.innerHTML = taskAppGroups.map((g, idx) => {
+      const injCnt = g.injectedPids.length;
+      const storeBadge = g.isWinStore ? '<span class="task-badge-store">WinStore</span>' : '';
+      const injBadge = injCnt > 0 ? `<span class="badge badge-green">已代理 (${injCnt})</span>` : '';
+      const cntBadge = g.pids.length > 1 ? `<span class="upstream-mini-tag">${g.pids.length} 个实例</span>` : '';
+      return `
+        <div class="task-app-row">
+          <div class="task-app-left">
+            <div class="task-app-icon">${renderIconHtml(g.icon, g.displayName)}</div>
+            <div class="task-app-info">
+              <div class="task-app-title-row">
+                <div class="task-app-title" title="${escapeHtml(g.displayName)}">${escapeHtml(g.displayName)}</div>
+                ${storeBadge}
+                ${injBadge}
+                ${cntBadge}
+              </div>
+              <div class="task-app-path" title="${escapeHtml(g.path)}">${escapeHtml(g.path)} (PID: ${g.mainPid})</div>
+            </div>
           </div>
-        </td>
-      </tr>
-    `).join('');
+          <div class="task-app-ops">
+            ${injCnt > 0 ? `<button class="btn ghost small-btn" data-tm-eject-idx="${idx}">卸载</button>` : ''}
+            <button class="btn primary small-btn" data-tm-select-idx="${idx}">选择代理</button>
+          </div>
+        </div>
+      `;
+    }).join('');
   }
 
   // ---- Upstream Modal ----
@@ -1086,23 +1222,32 @@
   });
   document.getElementById('btnTaskRefresh').addEventListener('click', loadTaskManager);
   document.getElementById('taskInjectedOnly').addEventListener('change', loadTaskManager);
-  document.getElementById('taskSearchInput').addEventListener('input', renderTaskTable);
+  document.getElementById('taskSearchInput').addEventListener('input', renderTaskList);
 
-  document.getElementById('taskTableBody').addEventListener('click', async e => {
-    const inj = e.target.closest('[data-tm-inject]');
-    const tree = e.target.closest('[data-tm-tree]');
-    const eject = e.target.closest('[data-tm-eject]');
-    if (inj || tree) {
-      const pid = Number((inj || tree).dataset.tmInject || (inj || tree).dataset.tmTree);
-      const res = await rpc('processes/inject', { pid, tree: !!tree });
-      if (res.state) applyState(res.state);
-      showToast(res.ok ? `已注入 ${res.count} 个进程` : (res.error || '注入失败'), !res.ok);
-      await loadTaskManager();
-    } else if (eject) {
-      const pid = Number(eject.dataset.tmEject);
-      const res = await rpc('processes/eject', { pid });
-      if (res.state) applyState(res.state);
-      showToast(res.ok ? `已从 PID ${pid} 卸载` : (res.error || '卸载失败'), !res.ok);
+  document.getElementById('taskAppList').addEventListener('click', async e => {
+    const selBtn = e.target.closest('[data-tm-select-idx]');
+    const ejBtn = e.target.closest('[data-tm-eject-idx]');
+    if (selBtn) {
+      const g = taskAppGroups[Number(selBtn.dataset.tmSelectIdx)];
+      if (!g) return;
+      document.getElementById('taskModalBackdrop').classList.add('hidden');
+      const pathLow = g.path.toLowerCase();
+      const existing = (appState?.targets || []).find(t => String(t.path || '').toLowerCase() === pathLow);
+      if (existing) {
+        openTargetModal(existing, existing);
+      } else {
+        openTargetModal({ name: g.displayName, path: g.path, args: '' }, null);
+      }
+    } else if (ejBtn) {
+      const g = taskAppGroups[Number(ejBtn.dataset.tmEjectIdx)];
+      if (!g || g.injectedPids.length === 0) return;
+      let okCnt = 0;
+      for (const pid of g.injectedPids) {
+        const res = await rpc('processes/eject', { pid });
+        if (res.ok) okCnt++;
+        if (res.state) applyState(res.state);
+      }
+      showToast(okCnt > 0 ? `已从 ${okCnt} 个实例卸载` : '卸载失败', okCnt === 0);
       await loadTaskManager();
     }
   });
@@ -1275,6 +1420,11 @@
     if (!btn) return;
     const id = btn.id;
     if (id === 'btnCloseDetail') return;
+    if (id === 'btnDetailHeaderEdit' && selectedTargetId) {
+      const t = (appState?.targets || []).find(x => x.id === selectedTargetId);
+      if (t) openTargetModal(t, t);
+      return;
+    }
     if (id === 'btnDetailLaunch' && selectedTargetId) {
       const res = await rpc('targets/launch', { id: selectedTargetId });
       if (res.state) applyState(res.state);
@@ -1338,10 +1488,39 @@
     }
   });
 
+  // Inline Detail Drawer Quick Config Updates
+  async function updateSelectedTargetInline(patch) {
+    if (!selectedTargetId) return;
+    const res = await rpc('targets/update', { id: selectedTargetId, ...patch });
+    if (res.state) applyState(res.state);
+    showToast(res.ok ? '已更新应用配置' : (res.error || '更新失败'), !res.ok);
+  }
+  document.getElementById('detailTreeSelect').addEventListener('change', e => {
+    updateSelectedTargetInline({ autoTree: e.target.value === '1' });
+  });
+  document.getElementById('detailNodeSelect').addEventListener('change', e => {
+    updateSelectedTargetInline({ nodeId: e.target.value });
+  });
+  document.getElementById('detailDnsSelect').addEventListener('change', e => {
+    updateSelectedTargetInline({ dnsMode: e.target.value });
+  });
+  document.getElementById('detailSyncSelect').addEventListener('change', e => {
+    const syncHandshake = e.target.value === '1';
+    e.target.classList.toggle('neutral', !syncHandshake);
+    updateSelectedTargetInline({ syncHandshake });
+  });
+
   // Target Modal
   document.getElementById('btnTargetCancel').addEventListener('click', closeTargetModal);
   document.getElementById('btnTargetSaveOnly').addEventListener('click', () => saveTarget(false));
   document.getElementById('btnTargetSaveLaunch').addEventListener('click', () => saveTarget(true));
+  document.getElementById('btnTargetKillRunning').addEventListener('click', async () => {
+    if (!pendingNewTargetPath) return;
+    const res = await rpc('targets/stopByPath', { path: pendingNewTargetPath });
+    if (res.state) applyState(res.state);
+    showToast(res.ok ? `已终止 ${res.killed || 0} 个后台实例` : (res.error || '终止失败'), !res.ok);
+    await refreshTargetRunningBanner();
+  });
 
   // Close modal via top-right X buttons
   document.querySelectorAll('[data-close-modal]').forEach(btn => {

@@ -9,6 +9,7 @@ struct RunningProcessItem {
     DWORD parentPid = 0;
     std::wstring name;
     std::wstring fullPath;
+    std::wstring windowTitle;
     bool is64Bit = true;
     bool injected = false;
 };

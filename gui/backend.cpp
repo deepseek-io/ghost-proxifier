@@ -968,6 +968,7 @@ json Backend::BuildProcessListJson(bool injectedOnly) {
             {"ppid", p.parentPid},
             {"name", WideToUtf8(p.name)},
             {"path", WideToUtf8(p.fullPath)},
+            {"windowTitle", WideToUtf8(p.windowTitle)},
             {"arch", p.is64Bit ? "x64" : "x86"},
             {"injected", p.injected},
             {"up", st.up},
@@ -976,7 +977,7 @@ json Backend::BuildProcessListJson(bool injectedOnly) {
             {"conns", st.conns},
             {"node", st.node},
             {"dns", st.dns},
-            {"icon", p.injected ? ExtractIconDataUri(p.fullPath) : ""}
+            {"icon", p.fullPath.empty() ? "" : ExtractIconDataUri(p.fullPath)}
         });
     }
     return arr;
@@ -1771,6 +1772,52 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
             }
         }
         return { {"ok", killed > 0}, {"killed", killed}, {"error", err}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "targets/checkRunning") {
+        std::string path = params.value("path", "");
+        if (path.empty()) return { {"ok", true}, {"count", 0}, {"pids", json::array()} };
+        std::string targetLower = ToLowerAscii(path);
+        std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(path))));
+        auto procs = EnumerateProcessesDetailed();
+        json pids = json::array();
+        for (const auto& p : procs) {
+            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
+            std::string ln = ToLowerAscii(WideToUtf8(p.name));
+            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+                pids.push_back(p.pid);
+            }
+        }
+        return { {"ok", true}, {"count", (int)pids.size()}, {"pids", pids} };
+    }
+
+    if (method == "targets/stopByPath") {
+        std::string path = params.value("path", "");
+        if (path.empty()) return { {"ok", false}, {"error", "Target path is required"} };
+        std::string targetLower = ToLowerAscii(path);
+        std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(path))));
+        auto procs = EnumerateProcessesDetailed();
+        int killed = 0;
+        std::string err;
+        for (const auto& p : procs) {
+            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
+            std::string ln = ToLowerAscii(WideToUtf8(p.name));
+            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+                if (TerminateProcessByPid(p.pid, err)) killed++;
+            }
+        }
+        // Recount remaining instances
+        Sleep(120);
+        auto after = EnumerateProcessesDetailed();
+        int remaining = 0;
+        for (const auto& p : after) {
+            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
+            std::string ln = ToLowerAscii(WideToUtf8(p.name));
+            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+                remaining++;
+            }
+        }
+        return { {"ok", killed > 0 || remaining == 0}, {"killed", killed}, {"remaining", remaining}, {"error", err}, {"state", BuildDashboardState()} };
     }
 
     if (method == "processes/inject") {
