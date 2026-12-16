@@ -56,6 +56,13 @@
     });
   }
 
+  document.getElementById('btnToggleSidebar').addEventListener('click', () => {
+    const sb = document.querySelector('.sidebar');
+    const btn = document.getElementById('btnToggleSidebar');
+    sb.classList.toggle('collapsed');
+    btn.textContent = sb.classList.contains('collapsed') ? '›' : '‹';
+  });
+
   document.getElementById('navList').addEventListener('click', e => {
     const btn = e.target.closest('.nav-item');
     if (btn) switchPage(btn.dataset.page);
@@ -74,14 +81,20 @@
     document.getElementById('topPillNode').textContent = up ? up.name : '未配置节点';
     const dot = document.getElementById('topPillDot');
     const st = document.getElementById('topPillStatus');
+    const sbBadge = document.getElementById('sidebarStatusBadge');
+    const sbDot = document.getElementById('sidebarStatusDot');
     const sb = document.getElementById('sidebarStatusText');
     if (up) {
       dot.className = 'dot dot-green';
       st.textContent = '代理已配置';
+      sbDot.className = 'dot dot-green';
+      sbBadge.style.color = '#16a34a';
       sb.textContent = '就绪';
     } else {
       dot.className = 'dot dot-gray';
       st.textContent = '未选择节点';
+      sbDot.className = 'dot dot-gray';
+      sbBadge.style.color = '#6f6e82';
       sb.textContent = '未配置';
     }
   }

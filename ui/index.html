@@ -11,8 +11,13 @@
     <!-- Left Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-title">GHOST</div>
-        <div class="brand-sub">PROXIFIER ENGINE</div>
+        <div class="brand-row">
+          <div>
+            <div class="brand-title">GHOST</div>
+            <div class="brand-sub">PROXIFIER ENGINE</div>
+          </div>
+          <button class="collapse-btn" id="btnToggleSidebar" title="折叠/展开侧栏">‹</button>
+        </div>
       </div>
 
       <nav class="nav-list" id="navList">
@@ -42,8 +47,8 @@
         <div class="sidebar-status-row">
           <span class="muted">上游状态</span>
           <span class="status-badge" id="sidebarStatusBadge">
-            <span class="dot dot-green"></span>
-            <span id="sidebarStatusText">就绪</span>
+            <span class="dot dot-gray" id="sidebarStatusDot"></span>
+            <span id="sidebarStatusText">未配置</span>
           </span>
         </div>
         <div class="sidebar-node-info" id="sidebarNodeInfo">127.0.0.1:7897</div>

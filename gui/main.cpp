@@ -43,6 +43,30 @@ void EnableDpiAwareness() {
     SetProcessDPIAware();
 }
 
+UINT GetEffectiveDpi(HWND hwnd) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        if (hwnd) {
+            using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+            auto fn = (GetDpiForWindowFn)GetProcAddress(user32, "GetDpiForWindow");
+            if (fn) {
+                UINT dpi = fn(hwnd);
+                if (dpi > 0) return dpi;
+            }
+        }
+        using GetDpiForSystemFn = UINT(WINAPI*)();
+        auto sysFn = (GetDpiForSystemFn)GetProcAddress(user32, "GetDpiForSystem");
+        if (sysFn) {
+            UINT dpi = sysFn();
+            if (dpi > 0) return dpi;
+        }
+    }
+    HDC hdc = GetDC(NULL);
+    UINT dpi = hdc ? (UINT)GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+    if (hdc) ReleaseDC(NULL, hdc);
+    return dpi > 0 ? dpi : 96;
+}
+
 void ApplyTitleBarTheme(HWND hwnd) {
     // Match the light #F5F5FA / #FFFFFF UI palette on Windows 11
     COLORREF captionColor = RGB(245, 245, 250);
@@ -114,8 +138,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lParam;
-        mmi->ptMinTrackSize.x = 920;
-        mmi->ptMinTrackSize.y = 620;
+        UINT dpi = GetEffectiveDpi(hwnd);
+        mmi->ptMinTrackSize.x = MulDiv(920, (int)dpi, 96);
+        mmi->ptMinTrackSize.y = MulDiv(620, (int)dpi, 96);
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        const RECT* suggested = (const RECT*)lParam;
+        if (suggested) {
+            SetWindowPos(
+                hwnd, NULL,
+                suggested->left, suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         return 0;
     }
 
@@ -214,12 +252,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
 
-    int width = 1180;
-    int height = 780;
-    int screenW = GetSystemMetrics(SM_CXSCREEN);
-    int screenH = GetSystemMetrics(SM_CYSCREEN);
-    int posX = (screenW - width) / 2;
-    int posY = (screenH - height) / 2;
+    UINT dpi = GetEffectiveDpi(NULL);
+    RECT workArea = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+
+    int workW = workArea.right - workArea.left;
+    int workH = workArea.bottom - workArea.top;
+    int width = MulDiv(1260, (int)dpi, 96);
+    int height = MulDiv(800, (int)dpi, 96);
+    if (width > workW - 32) width = workW - 32;
+    if (height > workH - 32) height = workH - 32;
+
+    int posX = workArea.left + (workW - width) / 2;
+    int posY = workArea.top + (workH - height) / 2;
 
     HWND hwnd = CreateWindowExW(
         0,
