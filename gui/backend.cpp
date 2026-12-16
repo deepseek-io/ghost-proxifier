@@ -199,39 +199,41 @@ void Backend::Start() {
     if (m_running.exchange(true)) return;
 
     // Bind stats UDP socket (45002)
-    m_statsSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (m_statsSock != INVALID_SOCKET) {
+    SOCKET statsSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (statsSock != INVALID_SOCKET) {
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = inet_addr("127.0.0.1");
         addr.sin_port = htons(45002);
-        if (bind(m_statsSock, (sockaddr*)&addr, sizeof(addr)) != 0) {
-            closesocket(m_statsSock);
-            m_statsSock = INVALID_SOCKET;
+        if (bind(statsSock, (sockaddr*)&addr, sizeof(addr)) != 0) {
+            closesocket(statsSock);
+            statsSock = INVALID_SOCKET;
         } else {
             u_long nb = 1;
-            ioctlsocket(m_statsSock, FIONBIO, &nb);
+            ioctlsocket(statsSock, FIONBIO, &nb);
         }
     }
+    m_statsSock = (uintptr_t)statsSock;
 
     // Bind dynamic UDP log socket
-    m_logSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (m_logSock != INVALID_SOCKET) {
+    SOCKET logSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (logSock != INVALID_SOCKET) {
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = inet_addr("127.0.0.1");
         addr.sin_port = 0;
-        if (bind(m_logSock, (sockaddr*)&addr, sizeof(addr)) == 0) {
+        if (bind(logSock, (sockaddr*)&addr, sizeof(addr)) == 0) {
             int len = sizeof(addr);
-            getsockname(m_logSock, (sockaddr*)&addr, &len);
+            getsockname(logSock, (sockaddr*)&addr, &len);
             m_logPort = ntohs(addr.sin_port);
             u_long nb = 1;
-            ioctlsocket(m_logSock, FIONBIO, &nb);
+            ioctlsocket(logSock, FIONBIO, &nb);
         } else {
-            closesocket(m_logSock);
-            m_logSock = INVALID_SOCKET;
+            closesocket(logSock);
+            logSock = INVALID_SOCKET;
         }
     }
+    m_logSock = (uintptr_t)logSock;
 
     m_lastSampleTick = GetTickCount();
     m_telemetryThread = std::thread(&Backend::TelemetryLoop, this);
@@ -240,13 +242,15 @@ void Backend::Start() {
 
 void Backend::Stop() {
     if (!m_running.exchange(false)) return;
-    if (m_statsSock != INVALID_SOCKET) {
-        closesocket(m_statsSock);
-        m_statsSock = INVALID_SOCKET;
+    SOCKET statsSock = (SOCKET)m_statsSock;
+    SOCKET logSock = (SOCKET)m_logSock;
+    if (statsSock != INVALID_SOCKET) {
+        closesocket(statsSock);
+        m_statsSock = (uintptr_t)INVALID_SOCKET;
     }
-    if (m_logSock != INVALID_SOCKET) {
-        closesocket(m_logSock);
-        m_logSock = INVALID_SOCKET;
+    if (logSock != INVALID_SOCKET) {
+        closesocket(logSock);
+        m_logSock = (uintptr_t)INVALID_SOCKET;
     }
     if (m_telemetryThread.joinable()) m_telemetryThread.join();
     if (m_watcherThread.joinable()) m_watcherThread.join();
@@ -394,30 +398,32 @@ void Backend::TelemetryLoop() {
     DWORD lastTickNotify = GetTickCount();
 
     while (m_running) {
+        SOCKET statsSock = (SOCKET)m_statsSock;
+        SOCKET logSock = (SOCKET)m_logSock;
         fd_set rfds;
         FD_ZERO(&rfds);
-        if (m_statsSock != INVALID_SOCKET) FD_SET(m_statsSock, &rfds);
-        if (m_logSock != INVALID_SOCKET) FD_SET(m_logSock, &rfds);
+        if (statsSock != INVALID_SOCKET) FD_SET(statsSock, &rfds);
+        if (logSock != INVALID_SOCKET) FD_SET(logSock, &rfds);
 
         timeval tv = { 0, 200000 };
-        if (m_statsSock != INVALID_SOCKET || m_logSock != INVALID_SOCKET) {
+        if (statsSock != INVALID_SOCKET || logSock != INVALID_SOCKET) {
             select(0, &rfds, NULL, NULL, &tv);
         } else {
             Sleep(200);
         }
 
-        if (m_statsSock != INVALID_SOCKET) {
-            int n = recv(m_statsSock, buf, sizeof(buf) - 1, 0);
+        if (statsSock != INVALID_SOCKET) {
+            int n = recv(statsSock, buf, sizeof(buf) - 1, 0);
             while (n > 0) {
                 HandleUdpPacket(buf, n);
-                n = recv(m_statsSock, buf, sizeof(buf) - 1, 0);
+                n = recv(statsSock, buf, sizeof(buf) - 1, 0);
             }
         }
-        if (m_logSock != INVALID_SOCKET) {
-            int n = recv(m_logSock, buf, sizeof(buf) - 1, 0);
+        if (logSock != INVALID_SOCKET) {
+            int n = recv(logSock, buf, sizeof(buf) - 1, 0);
             while (n > 0) {
                 HandleUdpPacket(buf, n);
-                n = recv(m_logSock, buf, sizeof(buf) - 1, 0);
+                n = recv(logSock, buf, sizeof(buf) - 1, 0);
             }
         }
 

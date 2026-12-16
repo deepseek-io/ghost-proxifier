@@ -67,6 +67,7 @@ target_link_libraries(ghost-proxifier-gui PRIVATE
     dwmapi
     uxtheme
     advapi32
+    version
 )
 
 set_target_properties(ghost-proxifier-gui PROPERTIES OUTPUT_NAME "ghost-proxifier-gui")

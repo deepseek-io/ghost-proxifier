@@ -141,8 +141,8 @@ private:
     };
     std::vector<WatchedRoot> m_watchedRoots;
 
-    SOCKET m_statsSock = INVALID_SOCKET;
-    SOCKET m_logSock = INVALID_SOCKET;
+    uintptr_t m_statsSock = ~static_cast<uintptr_t>(0);
+    uintptr_t m_logSock = ~static_cast<uintptr_t>(0);
     int m_logPort = 0;
 
     std::atomic<bool> m_running{ false };
