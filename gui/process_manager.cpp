@@ -146,7 +146,7 @@ std::vector<DWORD> CollectProcessTree(DWORD rootPid) {
 
 bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg) {
     std::wstring iniPath = dllDir + L"ghost_config.ini";
-    std::ofstream f(iniPath);
+    std::ofstream f(iniPath.c_str());
     if (!f.is_open()) return false;
     f << "proxy=" << cfg.proxyIp << "\n";
     f << "port=" << cfg.proxyPort << "\n";
@@ -195,11 +195,14 @@ bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& ou
     return true;
 }
 
+struct CaseInsensitiveLess {
+    bool operator()(const std::wstring& a, const std::wstring& b) const {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    }
+};
+
 static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& cfg) {
-    std::map<std::wstring, std::wstring, bool(*)(const std::wstring&, const std::wstring&)> envMap(
-        [](const std::wstring& a, const std::wstring& b) {
-            return _wcsicmp(a.c_str(), b.c_str()) < 0;
-        });
+    std::map<std::wstring, std::wstring, CaseInsensitiveLess> envMap;
 
     LPWCH rawEnv = GetEnvironmentStringsW();
     if (rawEnv) {

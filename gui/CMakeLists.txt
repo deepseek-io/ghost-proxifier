@@ -44,6 +44,8 @@ set(GUI_SOURCES
 
 add_executable(ghost-proxifier-gui WIN32 ${GUI_SOURCES})
 
+target_compile_definitions(ghost-proxifier-gui PRIVATE UNICODE _UNICODE)
+
 target_include_directories(ghost-proxifier-gui PRIVATE
     "${WEBVIEW2_DIR}/build/native/include"
     "${CMAKE_SOURCE_DIR}/third_party"

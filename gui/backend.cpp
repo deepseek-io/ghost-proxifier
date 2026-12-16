@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <ctime>
 #include <fstream>
@@ -74,7 +75,7 @@ void Backend::EnsureDefaultConfig() {
 
 void Backend::LoadConfig() {
     std::wstring cfgPath = GetExeDirectory() + L"config.json";
-    std::ifstream f(cfgPath);
+    std::ifstream f(cfgPath.c_str());
     json cfg = json::object();
     if (f.is_open()) {
         try {
@@ -189,7 +190,7 @@ void Backend::SaveConfig() {
     }
 
     std::wstring cfgPath = GetExeDirectory() + L"config.json";
-    std::ofstream f(cfgPath);
+    std::ofstream f(cfgPath.c_str());
     if (f.is_open()) {
         f << cfg.dump(2);
     }
@@ -203,7 +204,7 @@ void Backend::Start() {
     if (statsSock != INVALID_SOCKET) {
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         addr.sin_port = htons(45002);
         if (bind(statsSock, (sockaddr*)&addr, sizeof(addr)) != 0) {
             closesocket(statsSock);
@@ -220,7 +221,7 @@ void Backend::Start() {
     if (logSock != INVALID_SOCKET) {
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         addr.sin_port = 0;
         if (bind(logSock, (sockaddr*)&addr, sizeof(addr)) == 0) {
             int len = sizeof(addr);
