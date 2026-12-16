@@ -45,6 +45,9 @@ set(GUI_SOURCES
 add_executable(ghost-proxifier-gui WIN32 ${GUI_SOURCES})
 
 target_compile_definitions(ghost-proxifier-gui PRIVATE UNICODE _UNICODE)
+if(GHOST_ENABLE_OFFICIAL_IMPORT)
+    target_compile_definitions(ghost-proxifier-gui PRIVATE GHOST_ENABLE_OFFICIAL_IMPORT=1)
+endif()
 
 target_include_directories(ghost-proxifier-gui PRIVATE
     "${WEBVIEW2_DIR}/build/native/include"

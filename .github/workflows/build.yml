@@ -15,10 +15,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Configure x64
-        run: cmake -S . -B build_x64 -G "Visual Studio 17 2022" -A x64
+      - name: Configure x64 (Standard)
+        run: cmake -S . -B build_x64 -G "Visual Studio 17 2022" -A x64 -DGHOST_ENABLE_OFFICIAL_IMPORT=OFF
 
-      - name: Build x64 Release
+      - name: Build x64 Release (Standard)
         run: cmake --build build_x64 --config Release --parallel
 
       - name: Configure x86
@@ -27,19 +27,41 @@ jobs:
       - name: Build x86 Release
         run: cmake --build build_x86 --config Release --parallel
 
-      - name: Stage portable package
+      - name: Stage Standard package (通用版)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item bin\*.exe dist\
-          Copy-Item bin\*.dll dist\
-          Copy-Item bin\config.json dist\
-          Copy-Item -Recurse bin\ui dist\ui
-          Get-ChildItem -Recurse dist | Select-Object FullName, Length
+          New-Item -ItemType Directory -Force dist-standard | Out-Null
+          Copy-Item bin\*.exe dist-standard\
+          Copy-Item bin\*.dll dist-standard\
+          Copy-Item bin\config.json dist-standard\
+          Copy-Item -Recurse bin\ui dist-standard\ui
+          Get-ChildItem -Recurse dist-standard | Select-Object FullName, Length
 
-      - name: Upload portable artifact
+      - name: Configure and Build x64 GUI (Pro with official import)
+        run: |
+          cmake -S . -B build_x64 -G "Visual Studio 17 2022" -A x64 -DGHOST_ENABLE_OFFICIAL_IMPORT=ON
+          cmake --build build_x64 --config Release --target ghost-proxifier-gui --parallel
+
+      - name: Stage Pro package (高级版)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-pro | Out-Null
+          Copy-Item bin\*.exe dist-pro\
+          Copy-Item bin\*.dll dist-pro\
+          Copy-Item bin\config.json dist-pro\
+          Copy-Item -Recurse bin\ui dist-pro\ui
+          Get-ChildItem -Recurse dist-pro | Select-Object FullName, Length
+
+      - name: Upload Standard portable artifact (通用版)
         uses: actions/upload-artifact@v4
         with:
-          name: GhostProxifier-GUI-win64
-          path: dist/
+          name: GhostProxifier-GUI-win64-standard
+          path: dist-standard/
+          if-no-files-found: error
+
+      - name: Upload Pro portable artifact (高级版)
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhostProxifier-GUI-win64-pro
+          path: dist-pro/
           if-no-files-found: error

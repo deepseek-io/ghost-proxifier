@@ -14,6 +14,7 @@ foreach(OUTPUTCONFIG ${CMAKE_CONFIGURATION_TYPES})
 endforeach()
 
 option(BUILD_GUI "Build Ghost Proxifier WebView2 GUI" ON)
+option(GHOST_ENABLE_OFFICIAL_IMPORT "Enable importing configuration from official GhostProxifier" OFF)
 
 add_subdirectory(minhook)
 add_subdirectory(core)

@@ -86,9 +86,15 @@
   function renderSidebarAndPill() {
     if (!appState) return;
     const up = appState.activeUpstream;
+    const canImport = !!(appState.features && appState.features.officialImport);
+    const editionLabel = appState.edition === 'pro' ? '开源高级版' : '开源通用版';
     document.getElementById('sidebarNodeInfo').textContent = up ? `${up.addr} (${up.name})` : '未选定节点';
-    document.getElementById('sidebarVersion').textContent = `开源版 · v${appState.version || '1.0.0'}`;
+    document.getElementById('sidebarVersion').textContent = `${editionLabel} · v${appState.version || '1.0.0'}`;
     document.getElementById('topPillNode').textContent = up ? up.name : '未配置节点';
+    document.getElementById('btnHomeImportOfficial').classList.toggle('hidden', !canImport);
+    document.getElementById('btnUpImportOfficial').classList.toggle('hidden', !canImport);
+    document.getElementById('settingsMigrationTitle').classList.toggle('hidden', !canImport);
+    document.getElementById('settingsMigrationCard').classList.toggle('hidden', !canImport);
 
     const dot = document.getElementById('topPillDot');
     const st = document.getElementById('topPillStatus');
@@ -1389,6 +1395,10 @@
     showToast('节点延迟检测完成');
   }
   async function importOfficialConfig() {
+    if (!(appState?.features && appState.features.officialImport)) {
+      showToast('当前为通用版，不包含官方配置导入功能', true);
+      return;
+    }
     showToast('正在读取官方版配置...');
     const res = await rpc('config/importOfficial', {});
     if (res.state) applyState(res.state);

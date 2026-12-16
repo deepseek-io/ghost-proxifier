@@ -129,7 +129,9 @@ private:
     UpstreamNode FindUpstreamSnapshot(const std::string& preferredNodeId) const;
     int TestSingleUpstream(const UpstreamNode& node, const std::string& checkUrl);
     void RunAutoChecksIfDue();
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
     json ImportOfficialConfig(const std::string& customDirUtf8);
+#endif
 
     mutable std::mutex m_mutex;
     DnsSettings m_dns;

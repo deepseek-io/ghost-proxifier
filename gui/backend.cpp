@@ -2,7 +2,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
 #include <shlobj.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -15,7 +17,9 @@
 #include "process_manager.h"
 
 #pragma comment(lib, "ws2_32.lib")
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
 #pragma comment(lib, "shell32.lib")
+#endif
 
 static std::string CurrentTimeHMS() {
     std::time_t now = std::time(nullptr);
@@ -1110,6 +1114,13 @@ json Backend::BuildDashboardState() {
 
     return {
         {"version", "1.0.0-gui"},
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
+        {"edition", "pro"},
+        {"features", { {"officialImport", true} }},
+#else
+        {"edition", "standard"},
+        {"features", { {"officialImport", false} }},
+#endif
         {"logPort", m_logPort},
         {"dns", {
             {"enabled", m_dns.enabled},
@@ -1978,13 +1989,18 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
     }
 
     if (method == "config/importOfficial") {
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
         std::string customDir = params.value("dir", "");
         return ImportOfficialConfig(customDir);
+#else
+        return { {"ok", false}, {"error", "当前为通用版，未编译官方配置导入模块"} };
+#endif
     }
 
     return { {"ok", false}, {"error", "Unknown RPC method: " + method} };
 }
 
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
 namespace {
 bool FileExistsW(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
@@ -2253,3 +2269,4 @@ json Backend::ImportOfficialConfig(const std::string& customDirUtf8) {
         {"state", BuildDashboardState()}
     };
 }
+#endif
