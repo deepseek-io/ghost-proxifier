@@ -12,6 +12,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include "utils.h"
+#include "../core/ghost_control.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "psapi.lib")
@@ -124,6 +125,16 @@ static void WriteConfigForDll(const std::wstring& dllPath) {
         f << "proxy=" << buf << "\n";
     if (GetEnvironmentVariableA("GHOST_PROXY_PORT", buf, sizeof(buf)))
         f << "port=" << buf << "\n";
+    // C-20: keys the DLL's ini fallback understands but the CLI never wrote,
+    // so an ini-configured target lost the proxy type, credentials and AutoTree.
+    if (GetEnvironmentVariableA("GHOST_PROXY_TYPE", buf, sizeof(buf)))
+        f << "proxy_type=" << buf << "\n";
+    if (GetEnvironmentVariableA("GHOST_PROXY_USER", buf, sizeof(buf)))
+        f << "proxy_user=" << buf << "\n";
+    if (GetEnvironmentVariableA("GHOST_PROXY_PASS", buf, sizeof(buf)))
+        f << "proxy_pass=" << buf << "\n";
+    if (GetEnvironmentVariableA("GHOST_AUTO_TREE", buf, sizeof(buf)))
+        f << "auto_tree=" << buf << "\n";
     if (GetEnvironmentVariableA("GHOST_DNS", buf, sizeof(buf)))
         f << "dns=" << buf << "\n";
     if (GetEnvironmentVariableA("GHOST_DNS_PORT", buf, sizeof(buf)))
@@ -149,28 +160,21 @@ static DWORD DirectInject(DWORD pid, const std::wstring& dllPath) {
     HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     if (!h) return 2;
 
-    void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    // C-18: LoadLibraryW + UTF-16 path (CP_ACP broke non-ANSI install paths).
+    void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
     if (!loadLibraryAddr) {
         CloseHandle(h);
         return 3;
     }
 
-    // Convert wide path to ANSI for LoadLibraryA
-    int pathLenA = WideCharToMultiByte(CP_ACP, 0, dllPath.c_str(), -1, NULL, 0, NULL, NULL);
-    if (pathLenA <= 0) {
-        CloseHandle(h);
-        return 3;
-    }
-    std::string pathA(pathLenA, '\0');
-    WideCharToMultiByte(CP_ACP, 0, dllPath.c_str(), -1, &pathA[0], pathLenA, NULL, NULL);
-
-    void* m = VirtualAllocEx(h, NULL, pathLenA, MEM_COMMIT, PAGE_READWRITE);
+    SIZE_T pathBytes = (dllPath.length() + 1) * sizeof(wchar_t);
+    void* m = VirtualAllocEx(h, NULL, pathBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!m) {
         CloseHandle(h);
         return 4;
     }
 
-    if (!WriteProcessMemory(h, m, pathA.c_str(), pathLenA, NULL)) {
+    if (!WriteProcessMemory(h, m, dllPath.c_str(), pathBytes, NULL)) {
         VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
         return 5;
@@ -184,9 +188,10 @@ static DWORD DirectInject(DWORD pid, const std::wstring& dllPath) {
                   GetExitCodeThread(t, &loadResult) &&
                   loadResult != 0;
         CloseHandle(t);
-        VirtualFreeEx(h, m, 0, MEM_RELEASE);
+        // C-13: do not free the path while the remote thread may still read it.
+        if (waitResult == WAIT_OBJECT_0) VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
-        return ok ? 0 : 8;
+        return ok ? 0 : (waitResult == WAIT_TIMEOUT ? 9 : 8);
     }
 
     VirtualFreeEx(h, m, 0, MEM_RELEASE);
@@ -197,7 +202,9 @@ static DWORD DirectInject(DWORD pid, const std::wstring& dllPath) {
 // Fallback: try injecting via ghost_launcher.exe (for cross-arch scenarios
 // like x64 CLI injecting into x86 process, or when direct injection fails).
 static bool TryLauncherInject(DWORD pid, const std::wstring& launcherPath,
-                               const std::wstring& dllPath, bool elevated) {
+                               const std::wstring& dllPath, bool elevated,
+                               DWORD* outExitCode = nullptr) {
+    if (outExitCode) *outExitCode = 1;
     std::wstring params = std::to_wstring(pid) + L" \"" + dllPath + L"\"";
 
     if (elevated) {
@@ -231,11 +238,14 @@ static bool TryLauncherInject(DWORD pid, const std::wstring& launcherPath,
                         CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
         return false;
 
-    WaitForSingleObject(pi.hProcess, 15000);
     DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    if (WaitForSingleObject(pi.hProcess, 15000) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(pi.hProcess, &exitCode)) {
+        exitCode = 1; // still running / unknown: not success, not "access denied"
+    }
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (outExitCode) *outExitCode = exitCode;
     return exitCode == 0;
 }
 
@@ -272,6 +282,17 @@ static bool InjectOne(DWORD pid) {
     // 0. Write config file next to DLL so the target process can read it
     WriteConfigForDll(dllPath);
 
+    // C-06: an ejected Ghost stays resident but deactivated; re-activate it
+    // (it re-reads the ini written above) instead of loading a second copy.
+    if (ghostctl::IsDeactivated(pid)) {
+        if (ghostctl::RequestStart(pid, 5000) == ghostctl::Result::Ok) {
+            printf("  Re-activated Ghost in PID %lu\n", pid);
+            return true;
+        }
+        fprintf(stderr, "  Error: PID %lu did not re-activate within 5 s\n", pid);
+        return false;
+    }
+
     // 1. Direct injection (matches original ghost_injector approach)
     if (!crossArch) {
         DWORD result = DirectInject(pid, dllPath);
@@ -297,6 +318,7 @@ static bool InjectOne(DWORD pid) {
             case 5: errMsg = "Cannot write DLL path to target process"; break;
             case 6: errMsg = "Cannot create remote thread"; break;
             case 8: errMsg = "DLL load failed (LoadLibraryW returned NULL)"; break;
+            case 9: errMsg = "Timed out waiting for LoadLibraryW in target (it may still finish)"; break;
         }
         fprintf(stderr, "Error: Injection failed for PID %lu: %s (code %lu)\n",
                 pid, errMsg, result);
@@ -309,8 +331,11 @@ static bool InjectOne(DWORD pid) {
         return false;
     }
 
-    if (TryLauncherInject(pid, launcherPath, dllPath, false) ||
-        TryLauncherInject(pid, launcherPath, dllPath, true)) {
+    // C-13: only escalate (UAC) when the plain launcher could not open the
+    // process. A timeout/load failure retried elevated could inject twice.
+    DWORD launcherExit = 1;
+    if (TryLauncherInject(pid, launcherPath, dllPath, false, &launcherExit) ||
+        (launcherExit == 2 && TryLauncherInject(pid, launcherPath, dllPath, true))) {
         printf("  Injected PID %lu (%s)\n", pid, target64 ? "x64" : "x86");
         return true;
     }
@@ -610,77 +635,29 @@ int cmd_eject(int argc, wchar_t* argv[]) {
     // Eject from all matching processes
     int okCount = 0, failCount = 0;
     for (auto pid : ejectPids) {
+        // C-06: deactivate in place via the control channel. A remote
+        // FreeLibrary is never used: threads inside hook/worker code would
+        // crash once the DLL is unmapped.
         printf("Ejecting ghost_core from PID %lu...\n", pid);
-        bool ok = false;
-
-        HANDLE h = OpenProcess(
-            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-            PROCESS_VM_READ | PROCESS_VM_OPERATION,
-            FALSE, pid);
-        if (!h) {
-            fprintf(stderr, "  Error: Cannot open process %lu (error %lu)\n", pid, GetLastError());
-            failCount++;
+        if (ghostctl::IsDeactivated(pid)) {
+            printf("  Already deactivated\n");
+            okCount++;
             continue;
         }
-
-        HMODULE mods[1024];
-        DWORD needed = 0;
-        bool found = false;
-
-        if (EnumProcessModules(h, mods, sizeof(mods), &needed)) {
-            DWORD count = needed / sizeof(HMODULE);
-            if (count > 1024) count = 1024;
-
-            for (DWORD i = 0; i < count; i++) {
-                wchar_t name[MAX_PATH] = {};
-                if (GetModuleBaseNameW(h, mods[i], name, MAX_PATH)) {
-                    if (wcsstr(name, L"ghost_core")) {
-                        printf("  Found: %ls at 0x%p\n", name, mods[i]);
-
-                        LPTHREAD_START_ROUTINE freeLib =
-                            (LPTHREAD_START_ROUTINE)GetProcAddress(
-                                GetModuleHandleA("kernel32.dll"), "FreeLibrary");
-
-                        if (!freeLib) {
-                            fprintf(stderr, "  Error: Cannot find FreeLibrary address\n");
-                            break;
-                        }
-
-                        HANDLE t = CreateRemoteThread(h, NULL, 0, freeLib,
-                                                      mods[i], 0, NULL);
-                        if (!t) {
-                            fprintf(stderr, "  Error: Cannot create remote thread (error %lu)\n",
-                                    GetLastError());
-                            break;
-                        }
-
-                        WaitForSingleObject(t, 5000);
-                        DWORD exitCode = 0;
-                        GetExitCodeThread(t, &exitCode);
-                        CloseHandle(t);
-
-                        if (exitCode) {
-                            printf("  Unloaded successfully\n");
-                            found = true;
-                            ok = true;
-                        } else {
-                            fprintf(stderr, "  Error: FreeLibrary returned NULL\n");
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        CloseHandle(h);
-
-        if (!found) {
-            fprintf(stderr, "  Error: ghost_core not found in process %lu\n", pid);
-            failCount++;
-        } else if (ok) {
+        switch (ghostctl::RequestStop(pid, 5000)) {
+        case ghostctl::Result::Ok:
+            printf("  Deactivated (hooks disabled; DLL stays resident until the process exits)\n");
             okCount++;
-        } else {
+            break;
+        case ghostctl::Result::Timeout:
+            fprintf(stderr, "  Error: PID %lu did not acknowledge within 5 s\n", pid);
             failCount++;
+            break;
+        default:
+            fprintf(stderr, "  Error: no Ghost control channel in PID %lu (not injected, older core DLL,\n"
+                            "         sandboxed or elevated process). Restart the process to remove the proxy.\n", pid);
+            failCount++;
+            break;
         }
     }
 

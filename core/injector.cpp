@@ -113,6 +113,31 @@ bool SetThreadContextInject(HANDLE hProcess, HANDLE hThread,
 #endif
 }
 
+// C-13: shared timeout budget (must match ghost_launcher / ghost_injector).
+// The launcher waits kRemoteLoadTimeoutMs itself, so we wait longer on it.
+static const DWORD kRemoteLoadTimeoutMs = 10000;
+static const DWORD kLauncherTimeoutMs   = 15000;
+
+static bool RunCrossArchLauncher(const std::wstring& launcherPath, DWORD pid,
+                                 const std::wstring& fullDllPath) {
+    std::wstring cmd = L"\"" + launcherPath + L"\" " + std::to_wstring(pid) + L" \"" + fullDllPath + L"\"";
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
+
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return false;
+    DWORD waitResult = WaitForSingleObject(pi.hProcess, kLauncherTimeoutMs);
+    DWORD exitCode = 1;
+    bool ok = waitResult == WAIT_OBJECT_0 &&
+              GetExitCodeProcess(pi.hProcess, &exitCode) &&
+              exitCode == 0;
+    if (waitResult != WAIT_OBJECT_0)
+        NetLog("[Inject] Cross-arch launcher still running after %lu ms (PID %lu)", kLauncherTimeoutMs, pid);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return ok;
+}
+
 // --- Injection Core ---
 bool InjectDllW(HANDLE hProcess) {
     BOOL isWow64 = FALSE;
@@ -130,41 +155,9 @@ bool InjectDllW(HANDLE hProcess) {
 
     // Cross-arch injection helper
     if (GetModuleHandleA("ghost_core_x64.dll") && isWow64) {
-        std::wstring launcherPath = dir + L"\\ghost_launcher_x86.exe";
-        DWORD pid = GetProcessId(hProcess);
-        std::wstring cmd = L"\"" + launcherPath + L"\" " + std::to_wstring(pid) + L" \"" + fullDllPath + L"\"";
-        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
-
-        STARTUPINFOW si = { sizeof(si) };
-        PROCESS_INFORMATION pi = { 0 };
-        if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            DWORD waitResult = WaitForSingleObject(pi.hProcess, 3000);
-            DWORD exitCode = 1;
-            bool ok = waitResult == WAIT_OBJECT_0 &&
-                      GetExitCodeProcess(pi.hProcess, &exitCode) &&
-                      exitCode == 0;
-            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-            return ok;
-        }
-        return false;
+        return RunCrossArchLauncher(dir + L"\\ghost_launcher_x86.exe", GetProcessId(hProcess), fullDllPath);
     } else if (GetModuleHandleA("ghost_core_x86.dll") && !isWow64) {
-        std::wstring launcherPath = dir + L"\\ghost_launcher_x64.exe";
-        DWORD pid = GetProcessId(hProcess);
-        std::wstring cmd = L"\"" + launcherPath + L"\" " + std::to_wstring(pid) + L" \"" + fullDllPath + L"\"";
-        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(0);
-
-        STARTUPINFOW si = { sizeof(si) };
-        PROCESS_INFORMATION pi = { 0 };
-        if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            DWORD waitResult = WaitForSingleObject(pi.hProcess, 3000);
-            DWORD exitCode = 1;
-            bool ok = waitResult == WAIT_OBJECT_0 &&
-                      GetExitCodeProcess(pi.hProcess, &exitCode) &&
-                      exitCode == 0;
-            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-            return ok;
-        }
-        return false;
+        return RunCrossArchLauncher(dir + L"\\ghost_launcher_x64.exe", GetProcessId(hProcess), fullDllPath);
     }
 
     // Direct injection
@@ -178,13 +171,20 @@ bool InjectDllW(HANDLE hProcess) {
     }
     HANDLE t = CreateRemoteThread(hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)loadLibraryAddr, m, 0, NULL);
     if (t) {
-        DWORD waitResult = WaitForSingleObject(t, 1000);
+        DWORD waitResult = WaitForSingleObject(t, kRemoteLoadTimeoutMs);
         DWORD loadResult = 0;
         bool ok = waitResult == WAIT_OBJECT_0 &&
                   GetExitCodeThread(t, &loadResult) &&
                   loadResult != 0;
         CloseHandle(t);
-        VirtualFreeEx(hProcess, m, 0, MEM_RELEASE);
+        // C-13: the 1 s wait used to free the path while LoadLibraryW could
+        // still be reading it. On timeout the small buffer is leaked instead.
+        if (waitResult == WAIT_OBJECT_0) {
+            VirtualFreeEx(hProcess, m, 0, MEM_RELEASE);
+        } else {
+            NetLog("[Inject] Remote LoadLibraryW still running after %lu ms (PID %lu)",
+                kRemoteLoadTimeoutMs, GetProcessId(hProcess));
+        }
         return ok;
     }
     VirtualFreeEx(hProcess, m, 0, MEM_RELEASE);

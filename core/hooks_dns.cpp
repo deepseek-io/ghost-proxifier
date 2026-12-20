@@ -4,6 +4,75 @@
 // DNS Hook Implementations
 // ============================================================================
 
+// --- Names that must always be resolved by the system resolver ---
+// Single-label names (localhost, wpad, NetBIOS hosts), local-only suffixes and
+// IPv6 literals (inet_addr() only recognises IPv4 literals) never go to the
+// proxy DNS and are never subject to the dot-mode leak protection below.
+static bool IsLocalOnlyName(const std::string& d) {
+    if (d.empty()) return true;
+    if (d.find(':') != std::string::npos) return true;   // IPv6 literal
+    if (d.find('.') == std::string::npos) return true;   // single label
+    std::string l = d;
+    for (char& c : l) c = (char)tolower((unsigned char)c);
+    static const char* kLocalSuffixes[] = {
+        ".local", ".localhost", ".localdomain", ".lan", ".home.arpa", ".internal"
+    };
+    for (const char* suf : kLocalSuffixes) {
+        size_t n = strlen(suf);
+        if (l.size() >= n && l.compare(l.size() - n, n, suf) == 0) return true;
+    }
+    return false;
+}
+
+// C-17: in dot mode a failed proxy lookup used to fall back silently to the
+// system resolver, leaking the query outside the proxy. Fall back only when no
+// proxy is in use (Direct node) or for local-only names; otherwise fail closed.
+static bool AllowSystemDnsFallback(const std::string& dnsMode, const std::string& domain) {
+    if (dnsMode != "dot") return true;
+    if (IsLocalOnlyName(domain)) return true;
+    std::lock_guard<std::mutex> lock(g_ConfigMutex);
+    return g_Config.NodeName == "Direct";
+}
+
+// C-16: fake records must be Answer-section records with the right charset.
+// The owner name lives in the same LocalAlloc block (no FREE_OWNER flag), so
+// DnsFree/DnsRecordListFree releases everything with a single LocalFree.
+static PDNS_RECORD MakeFakeARecordW(PCWSTR name, DWORD ip_net) {
+    size_t nameBytes = (wcslen(name) + 1) * sizeof(WCHAR);
+    DNS_RECORDW* rec = (DNS_RECORDW*)LocalAlloc(LPTR, sizeof(DNS_RECORDW) + nameBytes);
+    if (!rec) return NULL;
+    rec->pNext = NULL;
+    rec->pName = (PWSTR)((BYTE*)rec + sizeof(DNS_RECORDW));
+    memcpy(rec->pName, name, nameBytes);
+    rec->wType = DNS_TYPE_A;
+    rec->wDataLength = sizeof(DNS_A_DATA);
+    rec->Flags.DW = 0;
+    rec->Flags.S.Section = DnsSectionAnswer;
+    rec->Flags.S.CharSet = DnsCharSetUnicode;
+    rec->dwTtl = 300;
+    rec->dwReserved = 0;
+    rec->Data.A.IpAddress = ip_net;
+    return (PDNS_RECORD)rec;
+}
+
+static PDNS_RECORD MakeFakeARecordA(PCSTR name, DWORD ip_net) {
+    size_t nameBytes = strlen(name) + 1;
+    DNS_RECORDA* rec = (DNS_RECORDA*)LocalAlloc(LPTR, sizeof(DNS_RECORDA) + nameBytes);
+    if (!rec) return NULL;
+    rec->pNext = NULL;
+    rec->pName = (PSTR)((BYTE*)rec + sizeof(DNS_RECORDA));
+    memcpy(rec->pName, name, nameBytes);
+    rec->wType = DNS_TYPE_A;
+    rec->wDataLength = sizeof(DNS_A_DATA);
+    rec->Flags.DW = 0;
+    rec->Flags.S.Section = DnsSectionAnswer;
+    rec->Flags.S.CharSet = DnsCharSetAnsi;
+    rec->dwTtl = 300;
+    rec->dwReserved = 0;
+    rec->Data.A.IpAddress = ip_net;
+    return (PDNS_RECORD)rec;
+}
+
 INT WSAAPI hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA* pHints, PADDRINFOA* ppResult) {
     if (!g_Initialized) return real_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
     PerformLazyInitialization();
@@ -22,7 +91,7 @@ INT WSAAPI hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
         dnsMode = g_Config.DnsMode;
     }
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         // Use first resolved IP to call real function (no actual DNS happens)
         struct in_addr first_addr;
@@ -42,6 +111,11 @@ INT WSAAPI hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA
         return real_getaddrinfo(ip_str, pServiceName, pHints, ppResult);
     }
     // Fallback to system resolver if proxy DNS fails
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] getaddrinfo: proxy DNS failed for %s; system DNS fallback refused (leak protection)", pNodeName);
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
     NetLog("[DNS-Proxy] getaddrinfo: proxy DNS failed for %s, fallback", pNodeName);
     INT ret = real_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
     if (ret == 0 && ppResult && *ppResult) {
@@ -75,7 +149,7 @@ INT WSAAPI hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRIN
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
         dnsMode = g_Config.DnsMode;
     }
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         struct in_addr first_addr;
         first_addr.s_addr = ips[0];
@@ -97,6 +171,11 @@ INT WSAAPI hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRIN
         return real_GetAddrInfoW(wip, pServiceName, pHints, ppResult);
     }
     // Fallback to system resolver
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] GetAddrInfoW: proxy DNS failed for %s; system DNS fallback refused (leak protection)", ascii_node);
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
     NetLog("[DNS-Proxy] GetAddrInfoW: proxy DNS failed for %s, fallback", ascii_node);
     INT ret = real_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     if (ret == 0 && ppResult && *ppResult) {
@@ -123,7 +202,7 @@ struct hostent* WSAAPI hook_gethostbyname(const char* name) {
         dnsMode = g_Config.DnsMode;
     }
     //NetLog("[DNS-HOOK] gethostbyname(%s) called, dnsMode=%s", name, dnsMode.c_str());
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         // Record all IP-domain mappings
         std::string all_ips;
@@ -143,6 +222,11 @@ struct hostent* WSAAPI hook_gethostbyname(const char* name) {
         return real_gethostbyname(ip_str);
     }
     // Fallback to system resolver
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] gethostbyname: proxy DNS failed for %s; system DNS fallback refused (leak protection)", name);
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return NULL;
+    }
     NetLog("[DNS-Proxy] gethostbyname: proxy DNS failed for %s, fallback", name);
     struct hostent* ret = real_gethostbyname(name);
     if (ret) {
@@ -188,7 +272,7 @@ INT WSAAPI hook_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName, DWORD dwNameSp
         dnsMode = g_Config.DnsMode;
     }
 
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         struct in_addr first_addr;
         first_addr.s_addr = ips[0];
@@ -211,6 +295,11 @@ INT WSAAPI hook_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName, DWORD dwNameSp
                                    timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     }
     // Fallback to system resolver
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] GetAddrInfoExW: proxy DNS failed for %s; system DNS fallback refused (leak protection)", ascii_node);
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
     NetLog("[DNS-Proxy] GetAddrInfoExW: proxy DNS failed for %s, fallback", ascii_node);
     INT ret = real_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult,
                                   timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
@@ -254,7 +343,7 @@ DNS_STATUS WINAPI hook_DnsQuery_W(PCWSTR pszName, WORD wType, DWORD Options,
         dnsMode = g_Config.DnsMode;
     }
 
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         // Record IP-domain mappings
         std::string all_ips;
@@ -266,35 +355,28 @@ DNS_STATUS WINAPI hook_DnsQuery_W(PCWSTR pszName, WORD wType, DWORD Options,
             if (!all_ips.empty()) all_ips += ", ";
             all_ips += s;
         }
+        // C-16: the proxy DNS only yields IPv4. Answering an AAAA query with an
+        // A record breaks callers; report "no AAAA records" so they use A.
+        if (wType == DNS_TYPE_AAAA) {
+            if (ppQueryResults) *ppQueryResults = NULL;
+            return DNS_INFO_NO_RECORDS;
+        }
         // Construct a fake DNS_RECORD for the resolved IP.
         // Use LocalAlloc so DnsFree can free it later (DnsApi uses LocalAlloc internally).
-        DWORD ip_net = ips[0];
-        size_t nameLen = (wcslen(pszName) + 1) * sizeof(WCHAR);
-
-        DNS_RECORDW* rec = (DNS_RECORDW*)LocalAlloc(LPTR, sizeof(DNS_RECORDW) + nameLen);
-        if (rec) {
-            rec->pNext = NULL;
-            rec->pName = (PWSTR)((BYTE*)rec + sizeof(DNS_RECORDW));
-            memcpy(rec->pName, pszName, nameLen);
-            rec->wType = wType;
-            rec->wDataLength = sizeof(DWORD);
-            rec->Flags.DW = 0;
-            rec->dwTtl = 300;
-            rec->dwReserved = 0;
-            if (wType == DNS_TYPE_A) {
-                rec->Data.A.IpAddress = ip_net;
-            } else {
-                // AAAA: the resolved IP is IPv4; downgrade to A record
-                rec->Data.A.IpAddress = ip_net;
-                rec->wType = DNS_TYPE_A;
-                rec->wDataLength = sizeof(DWORD);
-            }
-            *ppQueryResults = (PDNS_RECORD)rec;
+        PDNS_RECORD rec = MakeFakeARecordW(pszName, ips[0]);
+        if (rec && ppQueryResults) {
+            *ppQueryResults = rec;
             return ERROR_SUCCESS;
         }
+        if (rec) LocalFree(rec);
         // If allocation failed, fall through to real query
     }
     // Fallback to system resolver
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] DnsQuery_W: proxy DNS failed for %s; system DNS fallback refused (leak protection)", ascii_node);
+        if (ppQueryResults) *ppQueryResults = NULL;
+        return DNS_ERROR_RCODE_NAME_ERROR;
+    }
     NetLog("[DNS-Proxy] DnsQuery_W: proxy DNS failed for %s, fallback", ascii_node);
     DNS_STATUS ret = real_DnsQuery_W(pszName, wType, Options, pExtra, ppQueryResults, pReserved);
     if (ret == ERROR_SUCCESS && ppQueryResults && *ppQueryResults) {
@@ -334,7 +416,7 @@ DNS_STATUS WINAPI hook_DnsQuery_A(PCSTR pszName, WORD wType, DWORD Options,
         dnsMode = g_Config.DnsMode;
     }
 
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         std::string all_ips;
         for (DWORD ip : ips) {
@@ -345,32 +427,25 @@ DNS_STATUS WINAPI hook_DnsQuery_A(PCSTR pszName, WORD wType, DWORD Options,
             if (!all_ips.empty()) all_ips += ", ";
             all_ips += s;
         }
-        DWORD ip_net = ips[0];
-        size_t nameLen = strlen(pszName) + 1;
-        size_t wideNameBytes = nameLen * sizeof(WCHAR);
-
-        DNS_RECORDW* rec = (DNS_RECORDW*)LocalAlloc(LPTR, sizeof(DNS_RECORDW) + wideNameBytes);
-        if (rec) {
-            rec->pNext = NULL;
-            rec->pName = (PWSTR)((BYTE*)rec + sizeof(DNS_RECORDW));
-            MultiByteToWideChar(CP_ACP, 0, pszName, -1, rec->pName, (int)nameLen);
-            rec->wType = wType;
-            rec->wDataLength = sizeof(DWORD);
-            rec->Flags.DW = 0;
-            rec->dwTtl = 300;
-            rec->dwReserved = 0;
-            if (wType == DNS_TYPE_A) {
-                rec->Data.A.IpAddress = ip_net;
-            } else {
-                rec->Data.A.IpAddress = ip_net;
-                rec->wType = DNS_TYPE_A;
-                rec->wDataLength = sizeof(DWORD);
-            }
-            *ppQueryResults = (PDNS_RECORD)rec;
+        // C-16: no IPv4->AAAA downgrade; see DnsQuery_W.
+        if (wType == DNS_TYPE_AAAA) {
+            if (ppQueryResults) *ppQueryResults = NULL;
+            return DNS_INFO_NO_RECORDS;
+        }
+        // DnsQuery_A results are DNS_RECORDA with an ANSI owner name.
+        PDNS_RECORD rec = MakeFakeARecordA(pszName, ips[0]);
+        if (rec && ppQueryResults) {
+            *ppQueryResults = rec;
             return ERROR_SUCCESS;
         }
+        if (rec) LocalFree(rec);
     }
     // Fallback
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] DnsQuery_A: proxy DNS failed for %s; system DNS fallback refused (leak protection)", pszName);
+        if (ppQueryResults) *ppQueryResults = NULL;
+        return DNS_ERROR_RCODE_NAME_ERROR;
+    }
     NetLog("[DNS-Proxy] DnsQuery_A: proxy DNS failed for %s, fallback", pszName);
     DNS_STATUS ret = real_DnsQuery_A(pszName, wType, Options, pExtra, ppQueryResults, pReserved);
     if (ret == ERROR_SUCCESS && ppQueryResults && *ppQueryResults) {
@@ -411,35 +486,35 @@ DNS_STATUS WINAPI hook_DnsQueryEx(PDNS_QUERY_REQUEST pRequest, PDNS_QUERY_RESULT
         dnsMode = g_Config.DnsMode;
     }
 
-    std::vector<DWORD> ips = dnsMode == "dot" ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
+    std::vector<DWORD> ips = (dnsMode == "dot" && !IsLocalOnlyName(domain)) ? ProxyDnsResolve(domain.c_str()) : std::vector<DWORD>();
     if (!ips.empty()) {
         for (DWORD ip : ips) {
             RecordIpDomainMapping(ip, domain);
         }
-        DWORD ip_net = ips[0];
-        size_t nameLen = (wcslen(pRequest->QueryName) + 1) * sizeof(WCHAR);
-
-        DNS_RECORDW* rec = (DNS_RECORDW*)LocalAlloc(LPTR, sizeof(DNS_RECORDW) + nameLen);
+        // C-16: no IPv4->AAAA downgrade; see DnsQuery_W.
+        if (pRequest->QueryType == DNS_TYPE_AAAA) {
+            pResult->QueryStatus = DNS_INFO_NO_RECORDS;
+            pResult->QueryOptions = 0;
+            pResult->pQueryRecords = NULL;
+            return DNS_INFO_NO_RECORDS;
+        }
+        PDNS_RECORD rec = MakeFakeARecordW(pRequest->QueryName, ips[0]);
         if (rec) {
-            rec->pNext = NULL;
-            rec->pName = (PWSTR)((BYTE*)rec + sizeof(DNS_RECORDW));
-            memcpy(rec->pName, pRequest->QueryName, nameLen);
-            rec->wType = (pRequest->QueryType == DNS_TYPE_AAAA) ? DNS_TYPE_A : pRequest->QueryType;
-            rec->wDataLength = sizeof(DWORD);
-            rec->Flags.DW = 0;
-            rec->dwTtl = 300;
-            rec->dwReserved = 0;
-            rec->Data.A.IpAddress = ip_net;
-
-            pResult->Version = 1;
             pResult->QueryStatus = ERROR_SUCCESS;
             pResult->QueryOptions = 0;
-            pResult->pQueryRecords = (PDNS_RECORD)rec;
+            pResult->pQueryRecords = rec;
             return ERROR_SUCCESS;
         }
     }
 
     // Fallback to system resolver
+    if (!AllowSystemDnsFallback(dnsMode, domain)) {
+        NetLog("[DNS-Proxy] DnsQueryEx: proxy DNS failed for %s; system DNS fallback refused (leak protection)", ascii_node);
+        pResult->QueryStatus = DNS_ERROR_RCODE_NAME_ERROR;
+        pResult->QueryOptions = 0;
+        pResult->pQueryRecords = NULL;
+        return DNS_ERROR_RCODE_NAME_ERROR;
+    }
     NetLog("[DNS-Proxy] DnsQueryEx: proxy DNS failed for %s, fallback", ascii_node);
     DNS_STATUS ret = real_DnsQueryEx(pRequest, pResult, pCancelHandle);
     if (ret == ERROR_SUCCESS && pResult && pResult->pQueryRecords) {

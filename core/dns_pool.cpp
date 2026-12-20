@@ -20,7 +20,8 @@ SOCKET CreateDnsConn() {
     p_addr.sin_family = AF_INET;
     p_addr.sin_addr.s_addr = inet_addr(proxyIP.c_str());
     p_addr.sin_port = htons(proxyPort);
-    if (!real_connect || real_connect(s, (sockaddr*)&p_addr, sizeof(p_addr)) != 0) {
+    // C-11: bounded connect so a dead proxy cannot hang the resolving app thread.
+    if (!ConnectWithTimeout(s, (sockaddr*)&p_addr, sizeof(p_addr), 5000)) {
         closesocket(s);
         return INVALID_SOCKET;
     }

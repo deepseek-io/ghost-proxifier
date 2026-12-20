@@ -98,9 +98,14 @@ static BOOL WINAPI hook_CreateProcessW(
             lpStartupInfo, lpProcessInformation);
     }
 
+    // C-20: hand the config to this child explicitly (also when the caller
+    // supplied its own environment block, which used to drop every GHOST_*).
+    std::vector<wchar_t> childEnv = BuildChildEnvironmentBlock(
+        lpEnvironment, (dwCreationFlags & CREATE_UNICODE_ENVIRONMENT) != 0);
     BOOL ok = real_CreateProcessW(lpApplicationName, lpCommandLine,
         lpProcessAttributes, lpThreadAttributes, bInheritHandles,
-        dwCreationFlags | CREATE_SUSPENDED, lpEnvironment, lpCurrentDirectory,
+        dwCreationFlags | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+        childEnv.data(), lpCurrentDirectory,
         lpStartupInfo, lpProcessInformation);
     if (!ok) return FALSE;
 
@@ -127,11 +132,14 @@ static BOOL WINAPI hook_CreateProcessA(
 
     // CreateProcessA may forward to CreateProcessW internally; suppress the
     // W hook while creating so injection/resume happens exactly once here.
+    std::vector<wchar_t> childEnv = BuildChildEnvironmentBlock(
+        lpEnvironment, (dwCreationFlags & CREATE_UNICODE_ENVIRONMENT) != 0); // C-20
     bool prevSuppress = t_SuppressAutoInject;
     t_SuppressAutoInject = true;
     BOOL ok = real_CreateProcessA(lpApplicationName, lpCommandLine,
         lpProcessAttributes, lpThreadAttributes, bInheritHandles,
-        dwCreationFlags | CREATE_SUSPENDED, lpEnvironment, lpCurrentDirectory,
+        dwCreationFlags | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+        childEnv.data(), lpCurrentDirectory,
         lpStartupInfo, lpProcessInformation);
     t_SuppressAutoInject = prevSuppress;
     if (!ok) return FALSE;

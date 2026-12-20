@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <queue>
@@ -41,6 +43,16 @@ private:
     std::mutex m_queueMutex;
     std::queue<std::string> m_outboundQueue;
     bool m_ready = false;
+
+    // G-06: RPC worker threads capture `this`; the destructor waits for them.
+    std::mutex m_inflightMutex;
+    std::condition_variable m_inflightCv;
+    int m_inflight = 0;
+    std::atomic<bool> m_closing{ false };
+
+    // G-08: state-changing RPCs run one at a time so their read-modify-write
+    // sequences and the states they return cannot interleave.
+    std::mutex m_mutationMutex;
 
     friend class EnvCreatedHandler;
     friend class ControllerCreatedHandler;

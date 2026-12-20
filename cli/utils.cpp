@@ -28,26 +28,63 @@ std::wstring GetConfigPath() {
     return dir + L"config.json";
 }
 
+// C-19: MSVC streams interpret a char* path in the ANSI code page, so the old
+// UTF-8 conversion broke any non-ASCII install directory. Use the wide-path
+// overloads directly.
 json LoadConfig() {
     std::wstring path = GetConfigPath();
-    char mbPath[MAX_PATH] = {};
-    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, mbPath, MAX_PATH, NULL, NULL);
-    std::ifstream f(mbPath);
-    if (!f.is_open()) return json::object();
-    try {
-        return json::parse(f);
-    } catch (...) {
+    json parsed;
+    bool bad = false;
+    {
+        std::ifstream f(path.c_str());
+        if (!f.is_open()) return json::object();
+        try {
+            parsed = json::parse(f);
+            bad = !parsed.is_object();
+        } catch (...) {
+            bad = true;
+        }
+    }
+    if (bad) {
+        // C-19: never let a later SaveConfig silently replace a config we
+        // could not read; keep the original aside for the user.
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t suffix[64];
+        swprintf_s(suffix, L".bad-%04u%02u%02u-%02u%02u%02u",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        std::wstring backup = path + suffix;
+        if (MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING))
+            fprintf(stderr, "Warning: config.json is invalid; moved to %ls, using defaults\n", backup.c_str());
+        else
+            fprintf(stderr, "Warning: config.json is invalid and could not be backed up (%lu)\n", GetLastError());
         return json::object();
     }
+    return parsed;
 }
 
 void SaveConfig(const json& cfg) {
     std::wstring path = GetConfigPath();
-    char mbPath[MAX_PATH] = {};
-    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, mbPath, MAX_PATH, NULL, NULL);
-    std::ofstream f(mbPath);
-    if (f.is_open()) {
-        f << cfg.dump(2);
+    std::wstring tmp = path + L".tmp";
+    {
+        std::ofstream f(tmp.c_str(), std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) {
+            fprintf(stderr, "Error: cannot write %ls (%lu)\n", tmp.c_str(), GetLastError());
+            return;
+        }
+        f << cfg.dump(2, ' ', false, json::error_handler_t::replace);
+        f.flush();
+        if (!f.good()) {
+            f.close();
+            DeleteFileW(tmp.c_str());
+            fprintf(stderr, "Error: failed while writing %ls\n", tmp.c_str());
+            return;
+        }
+    }
+    // Atomic replace so a crash mid-write can't leave a truncated config.
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fprintf(stderr, "Error: cannot replace %ls (%lu)\n", path.c_str(), GetLastError());
+        DeleteFileW(tmp.c_str());
     }
 }
 

@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdio>
 #include <ctime>
+#include <cwctype>
 #include <fstream>
 #include <sstream>
 
@@ -44,6 +45,23 @@ static std::string ToLowerAscii(std::string s) {
     return s;
 }
 
+// Case-insensitive (Unicode-aware) path key with unified separators.
+static std::wstring NormalizePathKey(std::wstring p) {
+    std::replace(p.begin(), p.end(), L'/', L'\\');
+    if (!p.empty()) CharLowerBuffW(&p[0], (DWORD)p.size());
+    return p;
+}
+
+static std::wstring NormalizePathKeyUtf8(const std::string& utf8Path) {
+    return NormalizePathKey(Utf8ToWide(utf8Path));
+}
+
+// Destructive operations (terminate / inject) must match the full image path.
+// Processes whose path cannot be read are never matched by name alone.
+static bool ProcessMatchesPath(const RunningProcessItem& p, const std::wstring& targetKey) {
+    return !targetKey.empty() && !p.fullPath.empty() && NormalizePathKey(p.fullPath) == targetKey;
+}
+
 Backend::Backend() {
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -56,7 +74,13 @@ Backend::Backend() {
 }
 
 Backend::~Backend() {
-    Stop();
+    Stop();  // clears m_running so background loops stop at their next check
+    {
+        // G-06: wait for detached workers (auto latency checks) to finish.
+        // Bounded so a stuck network call cannot hang application exit.
+        std::unique_lock<std::mutex> lk(m_bgMutex);
+        m_bgCv.wait_for(lk, std::chrono::seconds(10), [this] { return m_bgTasks == 0; });
+    }
     WSACleanup();
 }
 
@@ -119,39 +143,84 @@ void Backend::LoadConfig() {
         }
     }
 
-    std::ifstream f(loadPath.c_str());
     json cfg = json::object();
-    if (f.is_open()) {
-        try {
-            cfg = json::parse(f);
-        } catch (...) {
-            cfg = json::object();
+    std::string loadWarning;
+    {
+        std::ifstream f(loadPath.c_str(), std::ios::binary);
+        if (f.is_open()) {
+            bool bad = false;
+            try {
+                cfg = json::parse(f);
+                if (!cfg.is_object()) bad = true;
+            } catch (const std::exception&) {
+                bad = true;
+            }
+            f.close();
+            if (bad) {
+                // G-05: never silently drop a corrupt config — the next SaveConfig
+                // would overwrite it. Keep a timestamped copy for the user.
+                cfg = json::object();
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                wchar_t suffix[64] = {};
+                swprintf_s(suffix, L".bad-%04u%02u%02u-%02u%02u%02u",
+                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                std::wstring backupPath = loadPath + suffix;
+                if (CopyFileW(loadPath.c_str(), backupPath.c_str(), FALSE)) {
+                    loadWarning = "[Config] config.json is corrupt and was reset to defaults; "
+                                  "original saved as " + WideToUtf8(backupPath);
+                } else {
+                    loadWarning = "[Config] config.json is corrupt and was reset to defaults; "
+                                  "backup failed (error " + std::to_string(GetLastError()) + ")";
+                }
+            }
         }
     }
+
+    // Type-safe accessors: json::value() throws when the stored type does not
+    // match the default, which would abort the whole load on one bad field.
+    auto JStr = [](const json& o, const char* k, const std::string& def) -> std::string {
+        auto it = o.find(k);
+        return (it != o.end() && it->is_string()) ? it->get<std::string>() : def;
+    };
+    auto JBool = [](const json& o, const char* k, bool def) -> bool {
+        auto it = o.find(k);
+        return (it != o.end() && it->is_boolean()) ? it->get<bool>() : def;
+    };
+    auto JInt = [](const json& o, const char* k, int def, int lo, int hi) -> int {
+        auto it = o.find(k);
+        if (it == o.end() || !it->is_number()) return def;
+        double v = it->get<double>();
+        if (v < lo || v > hi) return def;
+        return (int)v;
+    };
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
 
     if (cfg.contains("dns") && cfg["dns"].is_object()) {
-        m_dns.enabled = cfg["dns"].value("enabled", true);
-        m_dns.server = cfg["dns"].value("server", "8.8.8.8");
-        m_dns.port = cfg["dns"].value("port", 53);
-        m_dns.blockDoh = cfg["dns"].value("blockDoh", true);
+        const auto& d = cfg["dns"];
+        m_dns.enabled = JBool(d, "enabled", true);
+        m_dns.server = JStr(d, "server", "8.8.8.8");
+        m_dns.port = JInt(d, "port", 53, 1, 65535);
+        m_dns.blockDoh = JBool(d, "blockDoh", true);
     }
 
     m_upstreams.clear();
     if (cfg.contains("upstream") && cfg["upstream"].is_array()) {
         for (const auto& u : cfg["upstream"]) {
+            if (!u.is_object()) continue;
             UpstreamNode node;
-            node.id = u.value("id", GenerateShortId("node"));
-            node.name = u.value("name", node.id);
-            node.type = u.value("type", "Mixed");
-            node.addr = u.value("addr", "127.0.0.1:7897");
-            node.username = u.value("username", "");
-            node.password = u.value("password", "");
-            node.autoCheck = u.value("autoCheck", false);
-            node.active = u.value("active", false);
-            node.builtin = u.value("builtin", false);
+            node.id = JStr(u, "id", "");
+            if (node.id.empty()) node.id = GenerateShortId("node");
+            node.name = JStr(u, "name", node.id);
+            node.type = JStr(u, "type", "Mixed");
+            node.addr = JStr(u, "addr", "127.0.0.1:7897");
+            node.username = JStr(u, "username", "");
+            node.password = JStr(u, "password", "");
+            node.autoCheck = JBool(u, "autoCheck", false);
+            node.active = JBool(u, "active", false);
+            node.builtin = JBool(u, "builtin", false);
             m_upstreams.push_back(std::move(node));
         }
     }
@@ -162,14 +231,15 @@ void Backend::LoadConfig() {
         for (const auto& t : cfg["targets"]) {
             if (!t.is_object()) continue;
             TargetApp app;
-            app.id = t.value("id", GenerateShortId("app"));
-            app.name = t.value("name", "");
-            app.path = t.value("path", "");
-            app.args = t.value("args", "");
-            app.nodeId = t.value("nodeId", "");
-            app.dnsMode = t.value("dnsMode", "dot");
-            app.syncHandshake = t.value("syncHandshake", false);
-            app.autoTree = t.value("autoTree", true);
+            app.id = JStr(t, "id", "");
+            if (app.id.empty()) app.id = GenerateShortId("app");
+            app.name = JStr(t, "name", "");
+            app.path = JStr(t, "path", "");
+            app.args = JStr(t, "args", "");
+            app.nodeId = JStr(t, "nodeId", "");
+            app.dnsMode = JStr(t, "dnsMode", "dot");
+            app.syncHandshake = JBool(t, "syncHandshake", false);
+            app.autoTree = JBool(t, "autoTree", true);
             if (!app.path.empty()) {
                 if (app.name.empty()) {
                     app.name = WideToUtf8(GetFileNameFromPath(Utf8ToWide(app.path)));
@@ -184,8 +254,9 @@ void Backend::LoadConfig() {
         for (const auto& g : cfg["groups"]) {
             if (!g.is_object()) continue;
             CardGroup grp;
-            grp.id = g.value("id", GenerateShortId("grp"));
-            grp.name = g.value("name", "新建卡片组");
+            grp.id = JStr(g, "id", "");
+            if (grp.id.empty()) grp.id = GenerateShortId("grp");
+            grp.name = JStr(g, "name", "新建卡片组");
             if (g.contains("targetIds") && g["targetIds"].is_array()) {
                 for (const auto& tid : g["targetIds"]) {
                     if (tid.is_string()) grp.targetIds.push_back(tid.get<std::string>());
@@ -199,14 +270,18 @@ void Backend::LoadConfig() {
 
     if (cfg.contains("settings") && cfg["settings"].is_object()) {
         const auto& s = cfg["settings"];
-        std::string lang = s.value("language", "zh-CN");
+        std::string lang = JStr(s, "language", "zh-CN");
         m_settings.language = (lang == "en") ? "en" : "zh-CN";
-        m_settings.checkUrl = s.value("checkUrl", "http://www.google.com/generate_204");
-        m_settings.checkIntervalSec = s.value("checkIntervalSec", 60);
-        m_settings.logLevel = s.value("logLevel", "info");
-        m_settings.minimizeToTray = s.value("minimizeToTray", true);
-        m_settings.strictDns = s.value("strictDns", true);
+        m_settings.checkUrl = JStr(s, "checkUrl", "http://www.google.com/generate_204");
+        m_settings.checkIntervalSec = JInt(s, "checkIntervalSec", 60, 1, 86400);
+        m_settings.logLevel = JStr(s, "logLevel", "info");
+        m_settings.minimizeToTray = JBool(s, "minimizeToTray", true);
+        m_settings.strictDns = JBool(s, "strictDns", true);
     }
+    }
+
+    if (!loadWarning.empty()) {
+        AppendLogLine(loadWarning);
     }
 
     if (migratedFromLegacy || !hasUserCfg) {
@@ -215,6 +290,7 @@ void Backend::LoadConfig() {
 }
 
 void Backend::SaveConfig() {
+    std::lock_guard<std::mutex> saveLock(m_saveMutex);
     json cfg;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -278,12 +354,30 @@ void Backend::SaveConfig() {
 
     std::wstring cfgPath = GetUserConfigPath();
     std::wstring tmpPath = cfgPath + L".tmp";
-    std::ofstream f(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
-    if (f.is_open()) {
-        std::string dumped = cfg.dump(2);
-        f.write(dumped.data(), (std::streamsize)dumped.size());
-        f.close();
-        MoveFileExW(tmpPath.c_str(), cfgPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    std::string saveError;
+    {
+        std::ofstream f(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) {
+            saveError = "cannot open " + WideToUtf8(tmpPath);
+        } else {
+            std::string dumped = cfg.dump(2, ' ', false, json::error_handler_t::replace);
+            f.write(dumped.data(), (std::streamsize)dumped.size());
+            f.flush();
+            bool wrote = !f.fail();
+            f.close();
+            if (!wrote || f.fail()) {
+                saveError = "write failed (disk full?)";
+            }
+        }
+    }
+    if (saveError.empty() &&
+        !MoveFileExW(tmpPath.c_str(), cfgPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        saveError = "replace failed (error " + std::to_string(GetLastError()) + ")";
+    }
+    if (!saveError.empty()) {
+        DeleteFileW(tmpPath.c_str());  // never leave a half-written .tmp behind
+        AppendLogLine("[Config] Failed to save config.json: " + saveError +
+                      " — changes are kept in memory only");
     }
 }
 
@@ -348,9 +442,23 @@ void Backend::Stop() {
     if (m_watcherThread.joinable()) m_watcherThread.join();
 }
 
+// UDP payloads are untrusted bytes. Keep valid UTF-8 as-is; otherwise decode
+// as the ANSI code page (core may log in CP_ACP) so JSON serialization never
+// sees invalid UTF-8.
+static std::string NormalizeToUtf8(const char* buf, int len) {
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, buf, len, NULL, 0) > 0) {
+        return std::string(buf, len);
+    }
+    int wlen = MultiByteToWideChar(CP_ACP, 0, buf, len, NULL, 0);
+    if (wlen <= 0) return std::string();
+    std::wstring w(wlen, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, buf, len, &w[0], wlen);
+    return WideToUtf8(w);
+}
+
 void Backend::HandleUdpPacket(const char* buf, int len) {
     if (!buf || len <= 0) return;
-    std::string msg(buf, len);
+    std::string msg = NormalizeToUtf8(buf, len);
     while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
         msg.pop_back();
     }
@@ -401,7 +509,6 @@ void Backend::AppendLogLine(const std::string& line) {
     GetSystemTimeAsFileTime(&received);
     entry.receivedMs = FileTimeToUnixMs(
         (static_cast<ULONGLONG>(received.dwHighDateTime) << 32) | received.dwLowDateTime);
-    entry.seq = ++m_logSeq;
     entry.time = CurrentTimeHMS();
     entry.text = line;
 
@@ -422,6 +529,7 @@ void Backend::AppendLogLine(const std::string& line) {
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    entry.seq = ++m_logSeq; // assigned under m_mutex so concurrent writers never share a seq
     m_logs.push_back(entry);
     if (m_logs.size() > 400) {
         m_logs.pop_front();
@@ -528,13 +636,19 @@ void Backend::TelemetryLoop() {
             lastTickNotify = now;
             SampleThroughput();
             RunAutoChecksIfDue();
+            // Keep telemetry and child tracking alive without building hidden UI.
+            if (m_mainHwnd && (!IsWindowVisible(m_mainHwnd) || IsIconic(m_mainHwnd))) continue;
             std::function<void(const std::string&, const json&)> cb;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 cb = m_notifyCb;
             }
             if (cb) {
-                cb("tick", BuildDashboardState());
+                try {
+                    cb("tick", BuildDashboardState());
+                } catch (...) {
+                    // A failed snapshot must not kill the telemetry thread.
+                }
             }
         }
     }
@@ -954,76 +1068,111 @@ void Backend::RunAutoChecksIfDue() {
     }
     if (targets.empty()) return;
 
+    if (!m_running) return;
     s_checking.store(true);
-    std::thread([this, targets, checkUrl]() {
-        for (const auto& node : targets) {
-            if (!m_running) break;
-            int lat = TestSingleUpstream(node, checkUrl);
-            std::string ts = CurrentTimeHMS();
-            std::lock_guard<std::mutex> lock(m_mutex);
-            for (auto& u : m_upstreams) {
-                if (u.id == node.id) {
-                    u.latencyMs = lat;
-                    u.lastCheck = ts;
-                    break;
-                }
-            }
-        }
+    {
+        std::lock_guard<std::mutex> lk(m_bgMutex);
+        ++m_bgTasks;
+    }
+    auto finishTask = [this]() {
         s_checking.store(false);
-    }).detach();
+        std::lock_guard<std::mutex> lk(m_bgMutex);
+        --m_bgTasks;
+        m_bgCv.notify_all();
+    };
+    try {
+        std::thread([this, targets, checkUrl, finishTask]() {
+            try {
+                for (const auto& node : targets) {
+                    if (!m_running) break;
+                    int lat = TestSingleUpstream(node, checkUrl);
+                    std::string ts = CurrentTimeHMS();
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    for (auto& u : m_upstreams) {
+                        if (u.id == node.id) {
+                            u.latencyMs = lat;
+                            u.lastCheck = ts;
+                            break;
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+            finishTask();
+        }).detach();
+    } catch (...) {
+        finishTask();  // thread creation failed; don't leave s_checking stuck
+    }
 }
 
-json Backend::BuildTargetsJson() {
-    auto running = EnumerateProcessesDetailed();
-
+json Backend::BuildTargetsJson(const std::vector<RunningProcessItem>& running) {
     // Map lowercase exe path -> list of running PIDs & injected count
     struct PathMatchInfo {
         std::vector<DWORD> pids;
         std::vector<DWORD> injectedPids;
     };
-    std::map<std::string, PathMatchInfo> byPath;
-    std::map<std::string, PathMatchInfo> byName;
+    std::map<std::wstring, PathMatchInfo> byPath;
+    // Name matching is a display-only fallback for processes whose image path
+    // cannot be read (e.g. elevated). It never drives terminate/inject.
+    std::map<std::wstring, PathMatchInfo> byNameUnreadable;
 
     for (const auto& p : running) {
         if (!p.fullPath.empty()) {
-            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
-            byPath[lp].pids.push_back(p.pid);
-            if (p.injected) byPath[lp].injectedPids.push_back(p.pid);
+            auto& info = byPath[NormalizePathKey(p.fullPath)];
+            info.pids.push_back(p.pid);
+            if (p.injected) info.injectedPids.push_back(p.pid);
+        } else {
+            auto& info = byNameUnreadable[NormalizePathKey(p.name)];
+            info.pids.push_back(p.pid);
+            if (p.injected) info.injectedPids.push_back(p.pid);
         }
-        std::string ln = ToLowerAscii(WideToUtf8(p.name));
-        byName[ln].pids.push_back(p.pid);
-        if (p.injected) byName[ln].injectedPids.push_back(p.pid);
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    json arr = json::array();
-    for (const auto& t : m_targets) {
-        std::string lp = ToLowerAscii(t.path);
-        std::string ln = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(t.path))));
+    struct TargetRow {
+        TargetApp app;
         const PathMatchInfo* info = nullptr;
-        auto itP = byPath.find(lp);
-        if (itP != byPath.end()) info = &itP->second;
-        else {
-            auto itN = byName.find(ln);
-            if (itN != byName.end()) info = &itN->second;
-        }
-
-        json pidsArr = json::array();
-        json injArr = json::array();
         uint64_t up = 0, down = 0;
         int conns = 0;
-        if (info) {
-            for (DWORD pid : info->pids) pidsArr.push_back(pid);
-            for (DWORD pid : info->injectedPids) {
-                injArr.push_back(pid);
-                auto st = m_liveStats.find(pid);
-                if (st != m_liveStats.end()) {
-                    up += st->second.up;
-                    down += st->second.down;
-                    conns += st->second.conns;
+    };
+    std::vector<TargetRow> rows;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        rows.reserve(m_targets.size());
+        for (const auto& t : m_targets) {
+            TargetRow row;
+            row.app = t;
+            auto itP = byPath.find(NormalizePathKeyUtf8(t.path));
+            if (itP != byPath.end()) row.info = &itP->second;
+            else {
+                auto itN = byNameUnreadable.find(NormalizePathKey(GetFileNameFromPath(Utf8ToWide(t.path))));
+                if (itN != byNameUnreadable.end()) row.info = &itN->second;
+            }
+            if (row.info) {
+                for (DWORD pid : row.info->injectedPids) {
+                    auto st = m_liveStats.find(pid);
+                    if (st != m_liveStats.end()) {
+                        row.up += st->second.up;
+                        row.down += st->second.down;
+                        row.conns += st->second.conns;
+                    }
                 }
             }
+            rows.push_back(std::move(row));
         }
+    }
+
+    // Icon extraction touches the shell / disk: do it outside m_mutex.
+    json arr = json::array();
+    for (const auto& row : rows) {
+        const TargetApp& t = row.app;
+        json pidsArr = json::array();
+        json injArr = json::array();
+        if (row.info) {
+            for (DWORD pid : row.info->pids) pidsArr.push_back(pid);
+            for (DWORD pid : row.info->injectedPids) injArr.push_back(pid);
+        }
+        const uint64_t up = row.up, down = row.down;
+        const int conns = row.conns;
 
         std::string iconUri = ExtractIconDataUri(Utf8ToWide(t.path));
         arr.push_back({
@@ -1048,10 +1197,18 @@ json Backend::BuildTargetsJson() {
 
 json Backend::BuildProcessListJson(bool injectedOnly) {
     auto running = EnumerateProcessesDetailed();
+    // Resolve icons before taking m_mutex (shell / disk I/O).
+    std::vector<std::string> icons(running.size());
+    for (size_t i = 0; i < running.size(); ++i) {
+        const auto& p = running[i];
+        if (injectedOnly && !p.injected) continue;
+        if (!p.fullPath.empty()) icons[i] = ExtractIconDataUri(p.fullPath);
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
 
     json arr = json::array();
-    for (const auto& p : running) {
+    for (size_t i = 0; i < running.size(); ++i) {
+        const auto& p = running[i];
         if (injectedOnly && !p.injected) continue;
         ProcessLiveStats st;
         auto it = m_liveStats.find(p.pid);
@@ -1071,24 +1228,46 @@ json Backend::BuildProcessListJson(bool injectedOnly) {
             {"conns", st.conns},
             {"node", st.node},
             {"dns", st.dns},
-            {"icon", p.fullPath.empty() ? "" : ExtractIconDataUri(p.fullPath)}
+            {"icon", icons[i]}
         });
     }
     return arr;
 }
 
-json Backend::BuildDashboardState() {
-    auto running = EnumerateProcessesDetailed();
-    std::map<DWORD, uint64_t> createdMs;
-    for (const auto& proc : running) {
-        ULONGLONG ticks = 0;
-        if (proc.injected && GetProcessCreationTimeTicks(proc.pid, ticks))
-            createdMs.emplace(proc.pid, FileTimeToUnixMs(ticks));
+json Backend::BuildDashboardState(const std::vector<DWORD>& changed) {
+    DashboardInterest interest;
+    interest.changed.insert(changed.begin(), changed.end());
+    // G-08: revision is taken at the *earliest* read, so every field in this
+    // state was read after `rev` was assigned. The UI drops any state whose rev
+    // is lower than the one it already shows (e.g. a slow tick arriving after
+    // a mutation's response).
+    uint64_t rev = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        rev = ++m_stateRev;
+        for (const auto& t : m_targets) {
+            auto name = GetFileNameFromPath(Utf8ToWide(t.path));
+            std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+            interest.names.insert(std::move(name));
+        }
+        interest.terminals.insert(m_terminalPids.begin(), m_terminalPids.end());
+        for (const auto& st : m_liveStats) interest.heartbeats.insert(st.first);
+    }
+    std::vector<RunningProcessItem> running;
+    {
+        // RPC and telemetry can refresh concurrently. Never hold m_mutex during OS queries.
+        std::lock_guard<std::mutex> scan(m_dashboardScanMutex);
+        running = EnumerateDashboardProcesses(interest, m_dashboardCache);
     }
 
     uint64_t totalUp = 0, totalDown = 0;
     int totalConns = 0, injectedCount = 0;
     int latSum = 0, latCount = 0;
+
+    std::map<DWORD, std::string> injectedIcons;
+    for (const auto& p : running) {
+        if (p.injected && !p.fullPath.empty()) injectedIcons[p.pid] = ExtractIconDataUri(p.fullPath);
+    }
 
     json injectedProcs = json::array();
     {
@@ -1110,7 +1289,7 @@ json Backend::BuildDashboardState() {
             }
             injectedProcs.push_back({
                 {"pid", p.pid},
-                {"createdMs", createdMs[p.pid]},
+                {"createdMs", FileTimeToUnixMs(p.creationTicks)},
                 {"name", WideToUtf8(p.name)},
                 {"path", WideToUtf8(p.fullPath)},
                 {"arch", p.is64Bit ? "x64" : "x86"},
@@ -1120,12 +1299,12 @@ json Backend::BuildDashboardState() {
                 {"conns", st.conns},
                 {"node", st.node},
                 {"dns", st.dns},
-                {"icon", ExtractIconDataUri(p.fullPath)}
+                {"icon", injectedIcons[p.pid]}
             });
         }
     }
 
-    json targetsJson = BuildTargetsJson();
+    json targetsJson = BuildTargetsJson(running);
 
     std::lock_guard<std::mutex> lock(m_mutex);
     json upArr = json::array();
@@ -1137,7 +1316,8 @@ json Backend::BuildDashboardState() {
             {"type", u.type},
             {"addr", u.addr},
             {"username", u.username},
-            {"password", u.password},
+            // G-10: never ship the plaintext password to the WebView.
+            {"hasPassword", !u.password.empty()},
             {"autoCheck", u.autoCheck},
             {"active", u.active},
             {"builtin", u.builtin},
@@ -1195,6 +1375,11 @@ json Backend::BuildDashboardState() {
     json termArr = json::array();
     std::vector<DWORD> aliveTerms;
     for (DWORD tpid : m_terminalPids) {
+        // A concurrent launch after the scan started must survive this snapshot.
+        if (!interest.terminals.count(tpid)) {
+            aliveTerms.push_back(tpid);
+            continue;
+        }
         for (const auto& p : running) {
             if (p.pid == tpid) {
                 aliveTerms.push_back(tpid);
@@ -1216,6 +1401,7 @@ json Backend::BuildDashboardState() {
     m_terminalPids = std::move(aliveTerms);
 
     return {
+        {"rev", rev},
         {"version", "1.0.0-gui"},
 #ifdef GHOST_ENABLE_OFFICIAL_IMPORT
         {"edition", "pro"},
@@ -1822,7 +2008,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
 
         AppendLogLine("[Launch] Started & injected " + app.name + " (PID " + std::to_string(pid) + ") via " + lcfg.nodeName);
-        return { {"ok", true}, {"pid", pid}, {"state", BuildDashboardState()} };
+        return { {"ok", true}, {"pid", pid}, {"state", BuildDashboardState({pid})} };
     }
 
     if (method == "targets/injectRunning") {
@@ -1840,24 +2026,21 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         ProxyLaunchConfig lcfg;
         BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.autoTree, app.id, lcfg);
 
-        std::string targetLower = ToLowerAscii(app.path);
-        std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(app.path))));
+        const std::wstring targetKey = NormalizePathKeyUtf8(app.path);
         auto procs = EnumerateProcessesDetailed();
-        int count = 0;
+        std::vector<DWORD> changed;
         std::string lastErr;
         for (const auto& p : procs) {
-            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
-            std::string ln = ToLowerAscii(WideToUtf8(p.name));
-            if ((lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) && !p.injected) {
+            if (ProcessMatchesPath(p, targetKey) && !p.injected) {
                 if (InjectProcessByPid(p.pid, lcfg, lastErr)) {
-                    count++;
+                    changed.push_back(p.pid);
                 }
             }
         }
-        if (count == 0) {
+        if (changed.empty()) {
             return { {"ok", false}, {"error", lastErr.empty() ? "No un-injected running instances found" : lastErr} };
         }
-        return { {"ok", true}, {"count", count}, {"state", BuildDashboardState()} };
+        return { {"ok", true}, {"count", changed.size()}, {"state", BuildDashboardState(changed)} };
     }
 
     if (method == "targets/stop") {
@@ -1872,15 +2055,12 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
-        std::string targetLower = ToLowerAscii(app.path);
-        std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(app.path))));
+        const std::wstring targetKey = NormalizePathKeyUtf8(app.path);
         auto procs = EnumerateProcessesDetailed();
         int killed = 0;
         std::string err;
         for (const auto& p : procs) {
-            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
-            std::string ln = ToLowerAscii(WideToUtf8(p.name));
-            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+            if (ProcessMatchesPath(p, targetKey)) {
                 if (TerminateProcessByPid(p.pid, err)) killed++;
             }
         }
@@ -1890,14 +2070,11 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
     if (method == "targets/checkRunning") {
         std::string path = params.value("path", "");
         if (path.empty()) return { {"ok", true}, {"count", 0}, {"pids", json::array()} };
-        std::string targetLower = ToLowerAscii(path);
-        std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(path))));
+        const std::wstring targetKey = NormalizePathKeyUtf8(path);
         auto procs = EnumerateProcessesDetailed();
         json pids = json::array();
         for (const auto& p : procs) {
-            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
-            std::string ln = ToLowerAscii(WideToUtf8(p.name));
-            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+            if (ProcessMatchesPath(p, targetKey)) {
                 pids.push_back(p.pid);
             }
         }
@@ -1907,15 +2084,12 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
     if (method == "targets/stopByPath") {
         std::string path = params.value("path", "");
         if (path.empty()) return { {"ok", false}, {"error", "Target path is required"} };
-        std::string targetLower = ToLowerAscii(path);
-        std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(path))));
+        const std::wstring targetKey = NormalizePathKeyUtf8(path);
         auto procs = EnumerateProcessesDetailed();
         int killed = 0;
         std::string err;
         for (const auto& p : procs) {
-            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
-            std::string ln = ToLowerAscii(WideToUtf8(p.name));
-            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+            if (ProcessMatchesPath(p, targetKey)) {
                 if (TerminateProcessByPid(p.pid, err)) killed++;
             }
         }
@@ -1924,9 +2098,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         auto after = EnumerateProcessesDetailed();
         int remaining = 0;
         for (const auto& p : after) {
-            std::string lp = ToLowerAscii(WideToUtf8(p.fullPath));
-            std::string ln = ToLowerAscii(WideToUtf8(p.name));
-            if (lp == targetLower || (!targetNameLower.empty() && ln == targetNameLower)) {
+            if (ProcessMatchesPath(p, targetKey)) {
                 remaining++;
             }
         }
@@ -1956,14 +2128,14 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                 okCount++;
             }
         }
-        return { {"ok", okCount > 0}, {"count", okCount}, {"error", lastErr}, {"state", BuildDashboardState()} };
+        return { {"ok", okCount > 0}, {"count", okCount}, {"error", lastErr}, {"state", BuildDashboardState(pids)} };
     }
 
     if (method == "processes/eject") {
         DWORD pid = params.value("pid", (DWORD)0);
         std::string err;
         bool ok = EjectProcessByPid(pid, err);
-        return { {"ok", ok}, {"error", err}, {"state", BuildDashboardState()} };
+        return { {"ok", ok}, {"error", err}, {"state", BuildDashboardState({pid})} };
     }
 
     if (method == "processes/terminate") {
@@ -1987,7 +2159,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
             }
             AppendLogLine(std::string("[Terminal] Opened proxy ") + (usePs ? "PowerShell" : "CMD") + " (PID " + std::to_string(pid) + ")");
         }
-        return { {"ok", ok}, {"pid", pid}, {"error", err}, {"state", BuildDashboardState()} };
+        return { {"ok", ok}, {"pid", pid}, {"error", err}, {"state", BuildDashboardState({pid})} };
     }
 
     if (method == "upstream/add") {
@@ -2027,8 +2199,17 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                     if (params.contains("name")) u.name = params.value("name", u.name);
                     if (params.contains("addr")) u.addr = params.value("addr", u.addr);
                     if (params.contains("type")) u.type = params.value("type", u.type);
-                    if (params.contains("username")) u.username = params.value("username", u.username);
-                    if (params.contains("password")) u.password = params.value("password", u.password);
+                    if (params.contains("username") && params["username"].is_string()) {
+                        u.username = params["username"].get<std::string>();
+                    }
+                    // G-10: the UI no longer knows the stored password. An empty or
+                    // missing value means "keep"; clearing the username means
+                    // "no authentication" and drops the password with it.
+                    if (params.contains("password") && params["password"].is_string() &&
+                        !params["password"].get<std::string>().empty()) {
+                        u.password = params["password"].get<std::string>();
+                    }
+                    if (u.username.empty()) u.password.clear();
                     if (params.contains("autoCheck")) u.autoCheck = params.value("autoCheck", u.autoCheck);
                     found = true;
                     break;

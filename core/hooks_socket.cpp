@@ -48,6 +48,148 @@ static bool IsProxySockaddr(const sockaddr_storage& peer, const std::string& pro
     return false;
 }
 
+// --- IsProxyTarget: connect destination equals the configured proxy (IP AND port) ---
+static bool IsProxyTarget(const sockaddr* name, int namelen, const std::string& proxyIP, int proxyPort) {
+    if (!name) return false;
+    int need = (name->sa_family == AF_INET) ? (int)sizeof(sockaddr_in)
+             : (name->sa_family == AF_INET6) ? (int)sizeof(sockaddr_in6) : 0;
+    if (need == 0 || namelen < need) return false;
+    sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    memcpy(&ss, name, need);
+    return IsProxySockaddr(ss, proxyIP, proxyPort);
+}
+
+// --- BuildProxySockaddr: proxy address in the same family as the app's socket ---
+// For an AF_INET6 socket and an IPv4 proxy the address is v4-mapped, which only
+// works when IPV6_V6ONLY is off (Windows defaults it to ON). Clear it first; if
+// the socket is already bound the call may fail and connect reports the error.
+static int BuildProxySockaddr(SOCKET s, int family, const std::string& proxyIP, int proxyPort,
+    sockaddr_storage& p) {
+    memset(&p, 0, sizeof(p));
+    if (family == AF_INET) {
+        sockaddr_in* p4 = (sockaddr_in*)&p;
+        p4->sin_family = AF_INET;
+        p4->sin_addr.s_addr = inet_addr(proxyIP.c_str());
+        p4->sin_port = htons((u_short)proxyPort);
+        return (int)sizeof(sockaddr_in);
+    }
+    sockaddr_in6* p6 = (sockaddr_in6*)&p;
+    p6->sin6_family = AF_INET6;
+    in_addr a4 = {};
+    if (inet_pton(AF_INET, proxyIP.c_str(), &a4) == 1) {
+        unsigned char* b = (unsigned char*)&p6->sin6_addr;
+        b[10] = 0xff; b[11] = 0xff;
+        memcpy(b + 12, &a4, 4);
+        DWORD v6only = 0;
+        if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only)) != 0) {
+            NetLog("[Proxy] Could not clear IPV6_V6ONLY on socket %llu (%d); v4-mapped proxy connect may fail",
+                (unsigned long long)s, WSAGetLastError());
+        }
+    }
+    else {
+        inet_pton(AF_INET6, proxyIP.c_str(), &p6->sin6_addr);
+    }
+    p6->sin6_port = htons((u_short)proxyPort);
+    return (int)sizeof(sockaddr_in6);
+}
+
+// --- IsDirectConnectStillValid: error after a direct connect attempt that does ---
+// --- NOT mean the connection failed (in progress, or already connected).       ---
+static bool IsDirectConnectStillValid(int err) {
+    return err == WSAEWOULDBLOCK || err == WSAEALREADY || err == WSAEISCONN ||
+           err == WSAEINPROGRESS || err == ERROR_IO_PENDING;
+}
+
+// --- GetSocketType: SO_TYPE of a socket, 0 when the query fails ---
+static int GetSocketType(SOCKET s) {
+    int type = 0;
+    int optlen = sizeof(type);
+    if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen) != 0) return 0;
+    return type;
+}
+
+// --- Datagram connect handling: UDP can never go through the HTTP CONNECT tunnel ---
+enum class DgramConnectAction { PassThrough, Block, RedirectDns };
+
+static DgramConnectAction ClassifyDatagramConnect(const sockaddr* name, int namelen, int port,
+    int dnsProxyPort, sockaddr_storage& redir, int& redirLen) {
+    // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP
+    if (port == 443) return DgramConnectAction::Block;
+    if (port == 53 && dnsProxyPort > 0) {
+        memset(&redir, 0, sizeof(redir));
+        if (name->sa_family == AF_INET && namelen >= (int)sizeof(sockaddr_in)) {
+            sockaddr_in* l4 = (sockaddr_in*)&redir;
+            *l4 = *(const sockaddr_in*)name;
+            l4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            l4->sin_port = htons((u_short)dnsProxyPort);
+            redirLen = (int)sizeof(sockaddr_in);
+            return DgramConnectAction::RedirectDns;
+        }
+        if (name->sa_family == AF_INET6 && namelen >= (int)sizeof(sockaddr_in6) &&
+            IN6_IS_ADDR_V4MAPPED(&((const sockaddr_in6*)name)->sin6_addr)) {
+            sockaddr_in6* l6 = (sockaddr_in6*)&redir;
+            *l6 = *(const sockaddr_in6*)name;
+            unsigned char* b = (unsigned char*)&l6->sin6_addr;
+            memset(b, 0, 16);
+            b[10] = 0xff; b[11] = 0xff;
+            b[12] = 127; b[13] = 0; b[14] = 0; b[15] = 1;
+            l6->sin6_port = htons((u_short)dnsProxyPort);
+            redirLen = (int)sizeof(sockaddr_in6);
+            return DgramConnectAction::RedirectDns;
+        }
+        // Native IPv6 DNS: the local DNS proxy only listens on 127.0.0.1, leave it alone.
+    }
+    return DgramConnectAction::PassThrough;
+}
+
+// --- ListenerTableHasPort: this process owns a TCP listener on the given port ---
+// netPort is in network byte order (as stored in sockaddr_in::sin_port).
+static bool ListenerTableHasPort(ULONG af, DWORD pid, USHORT netPort) {
+    std::vector<BYTE> buf;
+    DWORD size = 0;
+    DWORD rc = ERROR_INSUFFICIENT_BUFFER;
+    for (int attempt = 0; attempt < 4 && rc == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+        if (size > 0) buf.resize(size);
+        rc = GetExtendedTcpTable(buf.empty() ? nullptr : buf.data(), &size, FALSE, af,
+            TCP_TABLE_OWNER_PID_LISTENER, 0);
+    }
+    if (rc != NO_ERROR || buf.empty()) return false;
+    if (af == AF_INET) {
+        const MIB_TCPTABLE_OWNER_PID* t = (const MIB_TCPTABLE_OWNER_PID*)buf.data();
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            if (t->table[i].dwOwningPid == pid && (USHORT)(t->table[i].dwLocalPort & 0xFFFF) == netPort)
+                return true;
+        }
+    } else {
+        const MIB_TCP6TABLE_OWNER_PID* t = (const MIB_TCP6TABLE_OWNER_PID*)buf.data();
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            if (t->table[i].dwOwningPid == pid && (USHORT)(t->table[i].dwLocalPort & 0xFFFF) == netPort)
+                return true;
+        }
+    }
+    return false;
+}
+
+// --- IsInboundAcceptedSocket: socket's local port is one this process listens on ---
+// Connections returned by accept()/AcceptEx never pass through the connect
+// hooks, so without this check every inbound connection would be classified
+// as a pre-existing proxy bypass and refused.
+static bool IsInboundAcceptedSocket(SOCKET s) {
+    sockaddr_storage local;
+    int llen = sizeof(local);
+    if (getsockname(s, (sockaddr*)&local, &llen) != 0) return false;
+    DWORD pid = GetCurrentProcessId();
+    if (local.ss_family == AF_INET) {
+        return ListenerTableHasPort(AF_INET, pid, ((const sockaddr_in*)&local)->sin_port);
+    }
+    if (local.ss_family == AF_INET6) {
+        USHORT port = ((const sockaddr_in6*)&local)->sin6_port;
+        return ListenerTableHasPort(AF_INET6, pid, port) || ListenerTableHasPort(AF_INET, pid, port);
+    }
+    return false;
+}
+
 // --- IsNonProxyExternalTcpSocket: check if a socket is a TCP socket connected ---
 // --- to an external address (not localhost, not proxy). Used to block pre-    ---
 // --- existing connections that bypass the proxy.                               ---
@@ -129,14 +271,21 @@ static SocketGate GateSocketIo(SOCKET s, const char* op) {
         ProxyHandshakeResult hs = EnsureProxyHandshake(s);
         if (hs == ProxyHandshakeResult::Proxied) return SocketGate::Proxied;
         if (hs == ProxyHandshakeResult::Failed) return SocketGate::Reject;
+        if (hs == ProxyHandshakeResult::PassThrough) return SocketGate::PassThrough;
 
         // Untracked socket: it bypassed connect hooks (pre-existing before
-        // injection). Classify without touching the handle.
+        // injection, or an inbound connection from accept). Classify once
+        // without touching the handle; the verdict is cached in the state table.
         int blockErr = 0;
         const char* reason = nullptr;
+        bool inbound = false;
         if (IsNonProxyExternalTcpSocket(s)) {
-            blockErr = WSAECONNRESET;
-            reason = "pre-existing non-proxy TCP connection";
+            if (IsInboundAcceptedSocket(s)) {
+                inbound = true;
+            } else {
+                blockErr = WSAECONNRESET;
+                reason = "pre-existing non-proxy TCP connection";
+            }
         } else if (IsConnectedQuicSocket(s)) {
             blockErr = WSAENETUNREACH;
             reason = "pre-existing QUIC UDP/443 connection";
@@ -151,8 +300,12 @@ static SocketGate GateSocketIo(SOCKET s, const char* op) {
             auto it = g_ProxyConnStates.find(s);
             if (it == g_ProxyConnStates.end()) {
                 auto entry = std::make_shared<ProxyConnEntry>();
-                entry->state = ProxyConnState::Blocked;
-                entry->blockedError = blockErr;
+                if (inbound) {
+                    entry->state = ProxyConnState::Direct;
+                } else {
+                    entry->state = ProxyConnState::Blocked;
+                    entry->blockedError = blockErr;
+                }
                 g_ProxyConnStates.emplace(s, std::move(entry));
                 inserted = true;
             } else {
@@ -162,6 +315,7 @@ static SocketGate GateSocketIo(SOCKET s, const char* op) {
             }
         }
         if (retry) continue;
+        if (inbound) return SocketGate::PassThrough;
         if (inserted) {
             NetLog("[Proxy] Blocked socket %llu in %s (%s): refusing I/O with WSA error %d; handle left open for app to close",
                 (unsigned long long)s, op, reason, blockErr);
@@ -177,7 +331,9 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
     if (!g_Initialized) return real_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLength, lpBytesSent, lpOverlapped);
     PerformLazyInitialization();
     ClearBlockedProxySocket(s);
-    if (name && (name->sa_family == AF_INET || name->sa_family == AF_INET6)) {
+    // ConnectEx is only valid on stream sockets; anything else goes straight to the real call.
+    if (name && (name->sa_family == AF_INET || name->sa_family == AF_INET6) &&
+        GetSocketType(s) == SOCK_STREAM) {
         char ip[INET6_ADDRSTRLEN] = { 0 };
         int port = 0;
         bool is_local = IsLoopbackSockaddr(name);
@@ -195,6 +351,7 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
                 struct in_addr addr4;
                 memcpy(&addr4, (char*)&t->sin6_addr + 12, 4);
                 inet_ntop(AF_INET, &addr4, ip, INET_ADDRSTRLEN);
+                GetDomainByRealIp(addr4.s_addr, domain);
             }
             else {
                 inet_ntop(AF_INET6, &(t->sin6_addr), ip, INET6_ADDRSTRLEN);
@@ -209,45 +366,48 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
             proxyPort = g_Config.ProxyPort;
             nodeName = g_Config.NodeName;
         }
-        if (!is_local && port != proxyPort && nodeName != "Direct") {
-            if (HasActiveTrackedProxySocket(s)) {
-                WSASetLastError(WSAEISCONN);
-                return FALSE;
-            }
+        bool toProxy = IsProxyTarget(name, namelen, proxyIP, proxyPort);
+        if (!is_local && HasActiveTrackedProxySocket(s)) {
+            WSASetLastError(WSAEISCONN);
+            return FALSE;
+        }
+        // C-17: ConnectEx (used by Chromium/.NET) must apply the same DoH block
+        // as connect/WSAConnect.
+        if (!is_local && !toProxy && IsKnownDoHServer(ip, port)) {
+            NetLog("[DNS] Blocking DoH server %s:%d (ConnectEx) to force DNS fallback", ip, port);
+            WSASetLastError(WSAECONNREFUSED);
+            return FALSE;
+        }
+        if (!is_local && (toProxy || nodeName == "Direct")) {
+            // Intentionally direct: record it so the I/O gate does not mistake
+            // it for a pre-existing bypass connection.
+            RegisterDirectSocket(s);
+            BOOL res = real_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLength, lpBytesSent, lpOverlapped);
+            int err = WSAGetLastError();
+            if (!res && !IsDirectConnectStillValid(err)) RemoveDirectSocketOnConnectFailure(s);
+            WSASetLastError(err);
+            return res;
+        }
+        if (!is_local) {
             NetLog("[Proxy] ConnectEx: %s:%d | %s", ip, port, domain.c_str());
-            // Save target info + initial data for deferred handshake
+            bool sync = false;
+            { std::lock_guard<std::mutex> lock(g_ConfigMutex); sync = g_Config.SyncHandshake; }
+            // Save target info for deferred handshake.
+            // C-14: the redirected ConnectEx sends no data, so its completion
+            // reports 0 bytes transferred. In async mode we must therefore NOT
+            // replay lpSendBuffer ourselves: a correct app sees 0 bytes sent and
+            // resends the data with WSASend, which would duplicate it. Only the
+            // synchronous-handshake path (which reports the real count via
+            // lpBytesSent) keeps the initial data.
             PendingProxy pp = { ip, port, name->sa_family, domain, {} };
-            if (lpSendBuffer && dwSendDataLength > 0) {
+            if (sync && lpSendBuffer && dwSendDataLength > 0) {
                 pp.initial_data.assign((char*)lpSendBuffer, (char*)lpSendBuffer + dwSendDataLength);
             }
             DWORD initialLen = (DWORD)pp.initial_data.size();
             RegisterPendingProxy(s, std::move(pp));
             // Redirect ConnectEx to proxy, suppress initial data (will be sent after handshake)
             sockaddr_storage p;
-            memset(&p, 0, sizeof(p));
-            int p_len = 0;
-            if (name->sa_family == AF_INET) {
-                sockaddr_in* p4 = (sockaddr_in*)&p;
-                p4->sin_family = AF_INET;
-                p4->sin_addr.s_addr = inet_addr(proxyIP.c_str());
-                p4->sin_port = htons(proxyPort);
-                p_len = sizeof(sockaddr_in);
-            }
-            else {
-                sockaddr_in6* p6 = (sockaddr_in6*)&p;
-                p6->sin6_family = AF_INET6;
-                DWORD a4 = inet_addr(proxyIP.c_str());
-                if (a4 != INADDR_NONE) {
-                    unsigned char* b = (unsigned char*)&p6->sin6_addr;
-                    b[10] = 0xff; b[11] = 0xff;
-                    memcpy(b + 12, &a4, 4);
-                }
-                else {
-                    inet_pton(AF_INET6, proxyIP.c_str(), &p6->sin6_addr);
-                }
-                p6->sin6_port = htons(proxyPort);
-                p_len = sizeof(sockaddr_in6);
-            }
+            int p_len = BuildProxySockaddr(s, name->sa_family, proxyIP, proxyPort, p);
 
             BOOL res = real_ConnectEx(s, (const sockaddr*)&p, p_len, NULL, 0, lpBytesSent, lpOverlapped);
             int err = WSAGetLastError();
@@ -258,8 +418,6 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
                 return FALSE;
             }
 
-            bool sync = false;
-            { std::lock_guard<std::mutex> lock(g_ConfigMutex); sync = g_Config.SyncHandshake; }
             if (sync) {
                 if (EnsureProxyHandshake(s) == ProxyHandshakeResult::Proxied) {
                     if (lpBytesSent) *lpBytesSent = initialLen;
@@ -300,32 +458,67 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
                 struct in_addr addr4;
                 memcpy(&addr4, (char*)&t->sin6_addr + 12, 4);
                 inet_ntop(AF_INET, &addr4, ip, INET_ADDRSTRLEN);
+                GetDomainByRealIp(addr4.s_addr, domain);
             }
             else {
                 inet_ntop(AF_INET6, &(t->sin6_addr), ip, INET6_ADDRSTRLEN);
             }
         }
+        std::string proxyIP;
+        int proxyPort;
+        std::string nodeName;
+        int dnsProxyPort;
+        {
+            std::lock_guard<std::mutex> lock(g_ConfigMutex);
+            proxyIP = g_Config.ProxyIP;
+            proxyPort = g_Config.ProxyPort;
+            nodeName = g_Config.NodeName;
+            // DNS redirection to the local gateway only in dot mode (matches
+            // sendto); QUIC blocking below applies in every mode.
+            dnsProxyPort = (g_Config.DnsMode == "dot") ? g_Config.DnsProxyPort : 0;
+        }
+
+        int sockType = GetSocketType(s);
+        if (sockType != SOCK_STREAM) {
+            // UDP and other non-stream sockets can never use the HTTP CONNECT tunnel.
+            if (sockType == SOCK_DGRAM) {
+                sockaddr_storage redir;
+                int redirLen = 0;
+                switch (ClassifyDatagramConnect(name, namelen, port, dnsProxyPort, redir, redirLen)) {
+                case DgramConnectAction::Block:
+                    NetLog("[QUIC] Blocking UDP 443 WSAConnect to %s:%d to force TCP fallback", ip, port);
+                    WSASetLastError(WSAENETUNREACH);
+                    return SOCKET_ERROR;
+                case DgramConnectAction::RedirectDns:
+                    return real_WSAConnect(s, (const sockaddr*)&redir, redirLen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+                default:
+                    break;
+                }
+            }
+            return real_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+        }
+
         if (IsKnownDoHServer(ip, port)) {
             NetLog("[DNS] Blocking DoH server %s:%d to force DNS fallback", ip, port);
             WSASetLastError(WSAECONNREFUSED);
             return SOCKET_ERROR;
         }
 
-        std::string proxyIP;
-        int proxyPort;
-        std::string nodeName;
-        {
-            std::lock_guard<std::mutex> lock(g_ConfigMutex);
-            proxyIP = g_Config.ProxyIP;
-            proxyPort = g_Config.ProxyPort;
-            nodeName = g_Config.NodeName;
+        bool toProxy = IsProxyTarget(name, namelen, proxyIP, proxyPort);
+        if (!is_local && HasActiveTrackedProxySocket(s)) {
+            WSASetLastError(WSAEISCONN);
+            return SOCKET_ERROR;
+        }
+        if (!is_local && (toProxy || nodeName == "Direct")) {
+            RegisterDirectSocket(s);
+            int res = real_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+            int err = WSAGetLastError();
+            if (res == SOCKET_ERROR && !IsDirectConnectStillValid(err)) RemoveDirectSocketOnConnectFailure(s);
+            WSASetLastError(err);
+            return res;
         }
 
-        if (!is_local && port != proxyPort && nodeName != "Direct") {
-            if (HasActiveTrackedProxySocket(s)) {
-                WSASetLastError(WSAEISCONN);
-                return SOCKET_ERROR;
-            }
+        if (!is_local) {
             // Check if socket is already connected to avoid 10056 (WSAEISCONN)
             sockaddr_storage peer;
             int plen = sizeof(peer);
@@ -338,30 +531,7 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
             RegisterPendingProxy(s, PendingProxy{ ip, port, name->sa_family, domain, {} });
             // Redirect connect to proxy (keep original socket blocking mode)
             sockaddr_storage p;
-            memset(&p, 0, sizeof(p));
-            int p_len = 0;
-            if (name->sa_family == AF_INET) {
-                sockaddr_in* p4 = (sockaddr_in*)&p;
-                p4->sin_family = AF_INET;
-                p4->sin_addr.s_addr = inet_addr(proxyIP.c_str());
-                p4->sin_port = htons(proxyPort);
-                p_len = sizeof(sockaddr_in);
-            }
-            else {
-                sockaddr_in6* p6 = (sockaddr_in6*)&p;
-                p6->sin6_family = AF_INET6;
-                DWORD a4 = inet_addr(proxyIP.c_str());
-                if (a4 != INADDR_NONE) {
-                    unsigned char* b = (unsigned char*)&p6->sin6_addr;
-                    b[10] = 0xff; b[11] = 0xff;
-                    memcpy(b + 12, &a4, 4);
-                }
-                else {
-                    inet_pton(AF_INET6, proxyIP.c_str(), &p6->sin6_addr);
-                }
-                p6->sin6_port = htons(proxyPort);
-                p_len = sizeof(sockaddr_in6);
-            }
+            int p_len = BuildProxySockaddr(s, name->sa_family, proxyIP, proxyPort, p);
 
             int res = real_WSAConnect(s, (const sockaddr*)&p, p_len, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
             int err = WSAGetLastError();
@@ -382,6 +552,9 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
                     return SOCKET_ERROR;
                 }
             }
+            // C-07: non-blocking socket -> handshake proactively so protocols
+            // where the server speaks first do not stall on select/poll.
+            if (res == SOCKET_ERROR && err == WSAEWOULDBLOCK) StartBackgroundHandshake(s);
             WSASetLastError(err);
             return res;
         }
@@ -409,7 +582,9 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             proxyIP = g_Config.ProxyIP;
             proxyPort = g_Config.ProxyPort;
             nodeName = g_Config.NodeName;
-            dnsProxyPort = g_Config.DnsProxyPort;
+            // DNS redirection to the local gateway only in dot mode (matches
+            // sendto); QUIC blocking below applies in every mode.
+            dnsProxyPort = (g_Config.DnsMode == "dot") ? g_Config.DnsProxyPort : 0;
         }
 
         if (name->sa_family == AF_INET) {
@@ -417,21 +592,6 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             port = ntohs(t->sin_port);
             inet_ntop(AF_INET, &(t->sin_addr), ip, INET_ADDRSTRLEN);
             GetDomainByRealIp(t->sin_addr.s_addr, domain);
-            int type = 0;
-            int optlen = sizeof(type);
-            getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen);
-            if (type == SOCK_DGRAM && port == 53 && dnsProxyPort > 0) {
-                sockaddr_in l = *t;
-                l.sin_addr.s_addr = inet_addr("127.0.0.1");
-                l.sin_port = htons(dnsProxyPort);
-                return real_connect(s, (sockaddr*)&l, sizeof(l));
-            }
-            // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP
-            if (type == SOCK_DGRAM && port == 443) {
-                NetLog("[QUIC] Blocking UDP 443 to %s:%d to force TCP fallback", ip, port);
-                WSASetLastError(WSAENETUNREACH);
-                return SOCKET_ERROR;
-            }
         }
         else {
             sockaddr_in6* t = (sockaddr_in6*)name;
@@ -440,50 +600,58 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
                 struct in_addr addr4;
                 memcpy(&addr4, (char*)&t->sin6_addr + 12, 4);
                 inet_ntop(AF_INET, &addr4, ip, INET_ADDRSTRLEN);
+                GetDomainByRealIp(addr4.s_addr, domain);
             }
             else {
                 inet_ntop(AF_INET6, &(t->sin6_addr), ip, INET6_ADDRSTRLEN);
             }
         }
+
+        int sockType = GetSocketType(s);
+        if (sockType != SOCK_STREAM) {
+            // UDP and other non-stream sockets can never use the HTTP CONNECT tunnel.
+            if (sockType == SOCK_DGRAM) {
+                sockaddr_storage redir;
+                int redirLen = 0;
+                switch (ClassifyDatagramConnect(name, namelen, port, dnsProxyPort, redir, redirLen)) {
+                case DgramConnectAction::Block:
+                    NetLog("[QUIC] Blocking UDP 443 to %s:%d to force TCP fallback", ip, port);
+                    WSASetLastError(WSAENETUNREACH);
+                    return SOCKET_ERROR;
+                case DgramConnectAction::RedirectDns:
+                    return real_connect(s, (const sockaddr*)&redir, redirLen);
+                default:
+                    break;
+                }
+            }
+            return real_connect(s, name, namelen);
+        }
+
         if (IsKnownDoHServer(ip, port)) {
             NetLog("[DNS] Blocking DoH server %s:%d to force DNS fallback", ip, port);
             WSASetLastError(WSAECONNREFUSED);
             return SOCKET_ERROR;
         }
-        if (!is_local && port != proxyPort && nodeName != "Direct") {
-            if (HasActiveTrackedProxySocket(s)) {
-                WSASetLastError(WSAEISCONN);
-                return SOCKET_ERROR;
-            }
+        bool toProxy = IsProxyTarget(name, namelen, proxyIP, proxyPort);
+        if (!is_local && HasActiveTrackedProxySocket(s)) {
+            WSASetLastError(WSAEISCONN);
+            return SOCKET_ERROR;
+        }
+        if (!is_local && (toProxy || nodeName == "Direct")) {
+            RegisterDirectSocket(s);
+            int res = real_connect(s, name, namelen);
+            int err = WSAGetLastError();
+            if (res == SOCKET_ERROR && !IsDirectConnectStillValid(err)) RemoveDirectSocketOnConnectFailure(s);
+            WSASetLastError(err);
+            return res;
+        }
+        if (!is_local) {
             NetLog("[Proxy] connect: %s:%d (Family: %d) | %s", ip, port, name->sa_family, domain.c_str());
             // Save target info for deferred HTTP CONNECT handshake
             RegisterPendingProxy(s, PendingProxy{ ip, port, name->sa_family, domain, {} });
             // Redirect connect to proxy (keep original socket blocking mode)
             sockaddr_storage p;
-            memset(&p, 0, sizeof(p));
-            int p_len = 0;
-            if (name->sa_family == AF_INET) {
-                sockaddr_in* p4 = (sockaddr_in*)&p;
-                p4->sin_family = AF_INET;
-                p4->sin_addr.s_addr = inet_addr(proxyIP.c_str());
-                p4->sin_port = htons(proxyPort);
-                p_len = sizeof(sockaddr_in);
-            }
-            else {
-                sockaddr_in6* p6 = (sockaddr_in6*)&p;
-                p6->sin6_family = AF_INET6;
-                DWORD a4 = inet_addr(proxyIP.c_str());
-                if (a4 != INADDR_NONE) {
-                    unsigned char* b = (unsigned char*)&p6->sin6_addr;
-                    b[10] = 0xff; b[11] = 0xff;
-                    memcpy(b + 12, &a4, 4);
-                }
-                else {
-                    inet_pton(AF_INET6, proxyIP.c_str(), &p6->sin6_addr);
-                }
-                p6->sin6_port = htons(proxyPort);
-                p_len = sizeof(sockaddr_in6);
-            }
+            int p_len = BuildProxySockaddr(s, name->sa_family, proxyIP, proxyPort, p);
 
             int res = real_connect(s, (const sockaddr*)&p, p_len);
             int err = WSAGetLastError();
@@ -504,6 +672,9 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
                     return SOCKET_ERROR;
                 }
             }
+            // C-07: non-blocking socket -> handshake proactively so protocols
+            // where the server speaks first do not stall on select/poll.
+            if (res == SOCKET_ERROR && err == WSAEWOULDBLOCK) StartBackgroundHandshake(s);
             WSASetLastError(err);
             return res;
         }
@@ -566,14 +737,18 @@ int WINAPI hook_sendto(SOCKET s, const char* buf, int len, int flags,
         dnsProxyPort = g_Config.DnsProxyPort;
         dnsMode = g_Config.DnsMode;
     }
-    if (to && (to->sa_family == AF_INET || to->sa_family == AF_INET6) && dnsProxyPort > 0 && dnsMode == "dot") {
-        int target_port = 0;
-        if (to->sa_family == AF_INET) target_port = ntohs(((sockaddr_in*)to)->sin_port);
-        else target_port = ntohs(((sockaddr_in6*)to)->sin6_port);
-
-        // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP.
-        // Reject this datagram only; never close the app-owned handle here.
-        if (target_port == 443) {
+    // C-17: QUIC is blocked in every DNS mode; DNS redirection only in dot mode.
+    if (to && (to->sa_family == AF_INET || to->sa_family == AF_INET6) &&
+        GetSocketType(s) == SOCK_DGRAM) {
+        int target_port = (to->sa_family == AF_INET)
+            ? ntohs(((const sockaddr_in*)to)->sin_port)
+            : ntohs(((const sockaddr_in6*)to)->sin6_port);
+        sockaddr_storage redir;
+        int redirLen = 0;
+        switch (ClassifyDatagramConnect(to, tolen, target_port,
+                    (dnsMode == "dot") ? dnsProxyPort : 0, redir, redirLen)) {
+        case DgramConnectAction::Block: {
+            // Reject this datagram only; never close the app-owned handle here.
             bool firstLog = false;
             MarkQuicRejectedLogged(s, firstLog);
             if (firstLog) {
@@ -583,29 +758,11 @@ int WINAPI hook_sendto(SOCKET s, const char* buf, int len, int flags,
             WSASetLastError(WSAENETUNREACH);
             return SOCKET_ERROR;
         }
-
-        if (target_port == 53) {
-            sockaddr_storage l;
-            memset(&l, 0, sizeof(l));
-            int l_len = 0;
-            if (to->sa_family == AF_INET) {
-                sockaddr_in* l4 = (sockaddr_in*)&l;
-                l4->sin_family = AF_INET;
-                l4->sin_addr.s_addr = inet_addr("127.0.0.1");
-                l4->sin_port = htons(dnsProxyPort);
-                l_len = sizeof(sockaddr_in);
-            }
-            else {
-                sockaddr_in6* l6 = (sockaddr_in6*)&l;
-                l6->sin6_family = AF_INET6;
-                unsigned char* b = (unsigned char*)&l6->sin6_addr;
-                b[10] = 0xff; b[11] = 0xff;
-                b[12] = 127; b[13] = 0; b[14] = 0; b[15] = 1;
-                l6->sin6_port = htons(dnsProxyPort);
-                l_len = sizeof(sockaddr_in6);
-            }
+        case DgramConnectAction::RedirectDns:
             NetLog("[DNS] hook_sendto: Translated Family:%d to 127.0.0.1:%d", to->sa_family, dnsProxyPort);
-            return real_sendto(s, buf, len, flags, (sockaddr*)&l, l_len);
+            return real_sendto(s, buf, len, flags, (sockaddr*)&redir, redirLen);
+        default:
+            break;
         }
     }
     return real_sendto(s, buf, len, flags, to, tolen);
@@ -625,12 +782,17 @@ int WINAPI hook_WSASendTo(
         dnsProxyPort = g_Config.DnsProxyPort;
         dnsMode = g_Config.DnsMode;
     }
-    if (lpTo && lpTo->sa_family == AF_INET && dnsProxyPort > 0 && dnsMode == "dot") {
-        int target_port = ntohs(((sockaddr_in*)lpTo)->sin_port);
-
-        // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP.
-        // Reject this datagram only; never close the app-owned handle here.
-        if (target_port == 443) {
+    // C-17: same policy as hook_sendto, now covering AF_INET6 as well.
+    if (lpTo && (lpTo->sa_family == AF_INET || lpTo->sa_family == AF_INET6) &&
+        GetSocketType(s) == SOCK_DGRAM) {
+        int target_port = (lpTo->sa_family == AF_INET)
+            ? ntohs(((const sockaddr_in*)lpTo)->sin_port)
+            : ntohs(((const sockaddr_in6*)lpTo)->sin6_port);
+        sockaddr_storage redir;
+        int redirLen = 0;
+        switch (ClassifyDatagramConnect(lpTo, iTolen, target_port,
+                    (dnsMode == "dot") ? dnsProxyPort : 0, redir, redirLen)) {
+        case DgramConnectAction::Block: {
             bool firstLog = false;
             MarkQuicRejectedLogged(s, firstLog);
             if (firstLog) {
@@ -640,20 +802,37 @@ int WINAPI hook_WSASendTo(
             WSASetLastError(WSAENETUNREACH);
             return SOCKET_ERROR;
         }
-
-        if (target_port == 53) {
-            sockaddr_in l = *(sockaddr_in*)lpTo;
-            l.sin_addr.s_addr = inet_addr("127.0.0.1");
-            l.sin_port = htons(dnsProxyPort);
+        case DgramConnectAction::RedirectDns:
             NetLog("[DNS] hook_WSASendTo: Translated to 127.0.0.1:%d", dnsProxyPort);
             return real_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
-                dwFlags, (sockaddr*)&l, sizeof(l), lpOverlapped,
+                dwFlags, (sockaddr*)&redir, redirLen, lpOverlapped,
                 lpCompletionRoutine);
+        default:
+            break;
         }
     }
     return real_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
         dwFlags, lpTo, iTolen, lpOverlapped,
         lpCompletionRoutine);
+}
+
+// Parse a DNS reply (bounds-checked), record IP->domain mappings for the connect
+// hooks and return the A records as a comma-separated string for logging.
+static std::string CollectDnsAnswersForLog(const char* buf, int len) {
+    std::string ips;
+    if (!buf || len < 12) return ips;
+    std::string queryDomain;
+    std::vector<DWORD> v4;
+    ParseDnsResponse(buf, len, &queryDomain, &v4, nullptr);
+    for (DWORD net_ip : v4) {
+        char ip[INET_ADDRSTRLEN] = { 0 };
+        in_addr a; a.s_addr = net_ip;
+        inet_ntop(AF_INET, &a, ip, sizeof(ip));
+        if (!ips.empty()) ips += ", ";
+        ips += ip;
+        if (!queryDomain.empty()) RecordIpDomainMapping(net_ip, queryDomain);
+    }
+    return ips;
 }
 
 int WINAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags,
@@ -677,41 +856,7 @@ int WINAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags,
             f->sin_addr.s_addr = inet_addr(dnsIP.c_str());
             f->sin_port = htons(dnsPort);
 
-            std::string ips = "";
-            if (ret >= 12) {
-                int a_off = 12;
-                unsigned short q_cnt = ntohs(*(unsigned short*)(buf + 4));
-                std::string query_domain = "";
-                for (int i = 0; i < q_cnt && a_off < ret; i++) {
-                    std::string d = GetDnsName(buf, a_off, ret);
-                    if (i == 0) query_domain = d;
-                    a_off += 4;
-                }
-                unsigned short a_cnt = ntohs(*(unsigned short*)(buf + 6));
-                for (int i = 0; i < a_cnt && a_off < ret; i++) {
-                    GetDnsName(buf, a_off, ret);
-                    if (a_off + 10 <= ret) {
-                        unsigned short type = ntohs(*(unsigned short*)(buf + a_off));
-                        unsigned short dlen = ntohs(*(unsigned short*)(buf + a_off + 8));
-                        if (type == 1 && dlen == 4 && a_off + 10 + 4 <= ret) {
-                            char ip[16];
-                            unsigned char* p = (unsigned char*)(buf + a_off + 10);
-                            sprintf_s(ip, "%u.%u.%u.%u", p[0], p[1], p[2], p[3]);
-                            if (!ips.empty())
-                                ips += ", ";
-                            ips += ip;
-                            if (!query_domain.empty()) {
-                                DWORD net_ip;
-                                memcpy(&net_ip, p, 4);
-                                RecordIpDomainMapping(net_ip, query_domain);
-                            }
-                        }
-                        a_off += 10 + dlen;
-                    }
-                    else
-                        break;
-                }
-            }
+            std::string ips = CollectDnsAnswersForLog(buf, (ret < len) ? ret : len);
             NetLog("[DNS] hook_recvfrom: Translated 127.0.0.1:%d -> %s:%d (len: "
                 "%d) A_Records: [%s]",
                 dnsProxyPort, dnsIP.c_str(), dnsPort, ret, ips.c_str());
@@ -748,40 +893,10 @@ int WINAPI hook_WSARecvFrom(
             DWORD bytes = lpNumberOfBytesRecvd ? *lpNumberOfBytesRecvd : 0;
 
             std::string ips = "";
-            if (bytes >= 12 && dwBufferCount > 0 && lpBuffers[0].buf) {
-                char* buf = lpBuffers[0].buf;
-                int a_off = 12;
-                unsigned short q_cnt = ntohs(*(unsigned short*)(buf + 4));
-                std::string query_domain = "";
-                for (int i = 0; i < q_cnt && a_off < bytes; i++) {
-                    std::string d = GetDnsName(buf, a_off, bytes);
-                    if (i == 0) query_domain = d;
-                    a_off += 4;
-                }
-                unsigned short a_cnt = ntohs(*(unsigned short*)(buf + 6));
-                for (int i = 0; i < a_cnt && a_off < bytes; i++) {
-                    GetDnsName(buf, a_off, bytes);
-                    if (a_off + 10 <= bytes) {
-                        unsigned short type = ntohs(*(unsigned short*)(buf + a_off));
-                        unsigned short dlen = ntohs(*(unsigned short*)(buf + a_off + 8));
-                        if (type == 1 && dlen == 4 && a_off + 10 + 4 <= bytes) {
-                            char ip[16];
-                            unsigned char* p = (unsigned char*)(buf + a_off + 10);
-                            sprintf_s(ip, "%u.%u.%u.%u", p[0], p[1], p[2], p[3]);
-                            if (!ips.empty())
-                                ips += ", ";
-                            ips += ip;
-                            if (!query_domain.empty()) {
-                                DWORD net_ip;
-                                memcpy(&net_ip, p, 4);
-                                RecordIpDomainMapping(net_ip, query_domain);
-                            }
-                        }
-                        a_off += 10 + dlen;
-                    }
-                    else
-                        break;
-                }
+            if (dwBufferCount > 0 && lpBuffers && lpBuffers[0].buf) {
+                // Only the first WSABUF is parsed; never read past its length.
+                DWORD usable = (bytes < lpBuffers[0].len) ? bytes : lpBuffers[0].len;
+                ips = CollectDnsAnswersForLog(lpBuffers[0].buf, (int)usable);
             }
             NetLog("[DNS] hook_WSARecvFrom: Translated 127.0.0.1:%d -> %s:%d "
                 "(len: %d) A_Records: [%s]",

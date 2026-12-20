@@ -16,6 +16,7 @@
 
 #include "process_manager.h"
 #include "ghost_injector.h"
+#include "ghost_control.h"
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -74,7 +75,8 @@ bool IsPid64Bit(DWORD pid) {
 }
 
 bool IsPidInjected(DWORD pid) {
-    return IsDllLoadedW(pid, L"ghost_core");
+    // C-06: an ejected Ghost stays resident but deactivated -> not "injected".
+    return IsDllLoadedW(pid, L"ghost_core") && !ghostctl::IsDeactivated(pid);
 }
 
 std::wstring GetProcessImageName(DWORD pid) {
@@ -103,13 +105,16 @@ bool GetProcessCreationTimeTicks(DWORD pid, ULONGLONG& outCreationTick) {
     return true;
 }
 
-std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
+static std::vector<RunningProcessItem> ReadProcesses(
+    const DashboardInterest* interest, DashboardCache* cache) {
     std::vector<RunningProcessItem> result;
+    const auto now = GetTickCount64();
 
     struct WinTitleMapCtx {
         std::map<DWORD, std::wstring> titles;
     } winCtx;
-    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+    // Window captions are used only by the on-demand process picker.
+    if (!interest) EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         if (!IsWindowVisible(hwnd)) return TRUE;
         if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
         int len = GetWindowTextLengthW(hwnd);
@@ -139,6 +144,14 @@ std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
             if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4 || pe.th32ProcessID == selfPid) {
                 continue;
             }
+            const DWORD pid = pe.th32ProcessID;
+            const bool heartbeat = interest && interest->heartbeats.count(pid);
+            const bool changed = interest && interest->changed.count(pid);
+            if (interest) {
+                const bool managed = interest->terminals.count(pid) ||
+                    interest->names.count(ToLowerWide(pe.szExeFile));
+                if (!cache->interested(pid, managed, heartbeat, changed)) continue;
+            }
             RunningProcessItem item;
             item.pid = pe.th32ProcessID;
             item.parentPid = pe.th32ParentProcessID;
@@ -150,6 +163,11 @@ std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
 
             HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
             if (h) {
+                FILETIME created{}, exited{}, kernel{}, user{};
+                if (interest && GetProcessTimes(h, &created, &exited, &kernel, &user)) {
+                    item.creationTicks = (static_cast<ULONGLONG>(created.dwHighDateTime) << 32)
+                        | created.dwLowDateTime;
+                }
                 wchar_t path[MAX_PATH] = {};
                 DWORD sz = MAX_PATH;
                 if (QueryFullProcessImageNameW(h, 0, path, &sz)) {
@@ -161,13 +179,25 @@ std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
                 }
                 CloseHandle(h);
             }
-            item.injected = IsDllLoadedW(pe.th32ProcessID, L"ghost_core");
+            const auto probe = [pid] { return IsPidInjected(pid); };
+            item.injected = cache ? cache->check(pid, item.creationTicks, now, heartbeat, changed, probe)
+                                  : probe();
             result.push_back(std::move(item));
         } while (Process32NextW(snap, &pe));
+        if (cache && GetLastError() == ERROR_NO_MORE_FILES) cache->finish();
     }
 
     CloseHandle(snap);
     return result;
+}
+
+std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
+    return ReadProcesses(nullptr, nullptr);
+}
+
+std::vector<RunningProcessItem> EnumerateDashboardProcesses(
+    const DashboardInterest& interest, DashboardCache& cache) {
+    return ReadProcesses(&interest, &cache);
 }
 
 std::vector<DWORD> CollectProcessTree(DWORD rootPid) {
@@ -184,12 +214,30 @@ std::vector<DWORD> CollectProcessTree(DWORD rootPid) {
     }
     CloseHandle(snap);
 
+    // G-07: th32ParentProcessID is never updated when the parent exits, so a
+    // recycled parent PID would "adopt" unrelated orphans. A real child is
+    // always created after its parent; reject candidates created earlier.
+    std::map<DWORD, ULONGLONG> ctCache;
+    auto creationOf = [&ctCache](DWORD pid) -> ULONGLONG {
+        auto it = ctCache.find(pid);
+        if (it != ctCache.end()) return it->second;
+        ULONGLONG ct = 0;
+        if (!GetProcessCreationTimeTicks(pid, ct)) ct = 0;
+        ctCache[pid] = ct;
+        return ct;
+    };
+
     std::vector<DWORD> queue = { rootPid };
     for (size_t i = 0; i < queue.size(); ++i) {
         DWORD parent = queue[i];
         for (const auto& p : pairs) {
-            if (p.second == parent && p.first != rootPid &&
+            if (p.second == parent && p.first != rootPid && p.first != parent &&
                 std::find(all.begin(), all.end(), p.first) == all.end()) {
+                ULONGLONG parentCt = creationOf(parent);
+                ULONGLONG childCt = creationOf(p.first);
+                if (parentCt != 0 && childCt != 0 && childCt < parentCt) {
+                    continue;  // parent PID was reused; not our descendant
+                }
                 all.push_back(p.first);
                 queue.push_back(p.first);
             }
@@ -198,9 +246,14 @@ std::vector<DWORD> CollectProcessTree(DWORD rootPid) {
     return all;
 }
 
+// G-03: serializes "write ghost_config.ini / set GHOST_* / inject" so that two
+// concurrent injections cannot overwrite each other's config before the DLL
+// (which reads it synchronously in DllMain) has consumed it.
+static std::mutex g_injectMutex;
+
 bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg) {
     std::wstring iniPath = dllDir + L"ghost_config.ini";
-    std::ofstream f(iniPath.c_str());
+    std::ofstream f(iniPath.c_str(), std::ios::out | std::ios::trunc);
     if (!f.is_open()) return false;
     f << "proxy=" << cfg.proxyIp << "\n";
     f << "proxy_type=" << cfg.proxyType << "\n";
@@ -215,7 +268,10 @@ bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg
     f << "auto_tree=" << (cfg.autoTree ? "1" : "0") << "\n";
     f << "log_port=" << cfg.logPort << "\n";
     f << "stats_port=" << cfg.statsPort << "\n";
-    return true;
+    f.flush();
+    bool ok = !f.fail();
+    f.close();
+    return ok && !f.fail();
 }
 
 static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
@@ -232,9 +288,8 @@ static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
     SetEnvironmentVariableA("GHOST_AUTO_TREE", cfg.autoTree ? "1" : "0");
     SetEnvironmentVariableA("GHOST_LOG_PORT", std::to_string(cfg.logPort).c_str());
     SetEnvironmentVariableA("GHOST_STATS_PORT", std::to_string(cfg.statsPort).c_str());
-    if (!cfg.guid.empty()) {
-        SetEnvironmentVariableA("GHOST_GUID", cfg.guid.c_str());
-    }
+    // Always set or clear, so a GUID from a previous injection never leaks into this one.
+    SetEnvironmentVariableA("GHOST_GUID", cfg.guid.empty() ? NULL : cfg.guid.c_str());
 }
 
 bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError) {
@@ -247,8 +302,16 @@ bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& ou
         return false;
     }
 
+    std::lock_guard<std::mutex> injectLock(g_injectMutex);
     ApplyGhostEnvToSelf(cfg);
-    WriteDllConfigFile(exeDir, cfg);
+    // An already-running target does not inherit our environment, so the DLL
+    // falls back to ghost_config.ini. If that cannot be written the target would
+    // pick up stale settings — treat it as a hard error.
+    if (!WriteDllConfigFile(exeDir, cfg)) {
+        outError = "Failed to write ghost_config.ini in " + WideToUtf8(exeDir) +
+                   " (check folder permissions)";
+        return false;
+    }
 
     if (!InjectDllW(pid, dllPath.c_str())) {
         outError = "Failed to inject PID " + std::to_string(pid) + " (try running as Administrator for elevated targets)";
@@ -293,6 +356,8 @@ static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& 
     envMap[L"GHOST_STATS_PORT"] = std::to_wstring(cfg.statsPort);
     if (!cfg.guid.empty()) {
         envMap[L"GHOST_GUID"] = Utf8ToWide(cfg.guid);
+    } else {
+        envMap.erase(L"GHOST_GUID");  // don't inherit a stale GUID from our own env
     }
 
     std::vector<wchar_t> block;
@@ -331,6 +396,9 @@ bool LaunchProcessSuspendedAndInject(
     }
 
     std::wstring exeDir = GetExeDirectory();
+    std::lock_guard<std::mutex> injectLock(g_injectMutex);
+    // The child gets GHOST_* via its explicit environment block, which the DLL
+    // prefers over the ini, so an ini write failure here is non-fatal.
     WriteDllConfigFile(exeDir, cfg);
     std::vector<wchar_t> envBlock = BuildChildEnvironmentBlock(cfg);
 
@@ -353,23 +421,31 @@ bool LaunchProcessSuspendedAndInject(
     bool target64 = IsPid64Bit(pi.dwProcessId);
     std::wstring dllPath = exeDir + (target64 ? L"ghost_core_x64.dll" : L"ghost_core_x86.dll");
 
+    // G-04: never resume a target that is not proxied — it would silently leak
+    // traffic outside the proxy. Kill the suspended process instead.
     if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        ResumeThread(pi.hThread);
+        TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        outError = "Core DLL not found: " + WideToUtf8(dllPath);
+        outPid = 0;
+        outError = "Core DLL not found: " + WideToUtf8(dllPath) + " (target was not started)";
         return false;
     }
 
-    bool injected = InjectDllW(pi.dwProcessId, dllPath.c_str());
+    if (!InjectDllW(pi.dwProcessId, dllPath.c_str())) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        outError = "DLL injection failed for PID " + std::to_string(outPid) +
+                   "; the target was terminated to avoid unproxied traffic "
+                   "(try running as Administrator)";
+        outPid = 0;
+        return false;
+    }
+
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-
-    if (!injected) {
-        outError = "Process started (PID " + std::to_string(outPid) + ") but DLL injection failed";
-        return false;
-    }
     return true;
 }
 
@@ -395,7 +471,8 @@ bool LaunchProxyTerminal(bool usePowerShell, const ProxyLaunchConfig& cfg, DWORD
     cmdBuf.push_back(L'\0');
 
     std::wstring exeDir = GetExeDirectory();
-    WriteDllConfigFile(exeDir, cfg);
+    std::lock_guard<std::mutex> injectLock(g_injectMutex);
+    WriteDllConfigFile(exeDir, cfg);  // non-fatal: env block takes precedence
     std::vector<wchar_t> envBlock = BuildChildEnvironmentBlock(cfg);
 
     STARTUPINFOW si = { sizeof(si) };
@@ -415,71 +492,52 @@ bool LaunchProxyTerminal(bool usePowerShell, const ProxyLaunchConfig& cfg, DWORD
     outPid = pi.dwProcessId;
     bool target64 = IsPid64Bit(pi.dwProcessId);
     std::wstring dllPath = exeDir + (target64 ? L"ghost_core_x64.dll" : L"ghost_core_x86.dll");
-    bool ok = InjectDllW(pi.dwProcessId, dllPath.c_str());
+    if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        outPid = 0;
+        outError = "Core DLL not found: " + WideToUtf8(dllPath) + " (terminal was not started)";
+        return false;
+    }
+
+    if (!InjectDllW(pi.dwProcessId, dllPath.c_str())) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        outError = "Terminal injection failed (PID " + std::to_string(outPid) +
+                   "); the terminal was closed to avoid unproxied traffic";
+        outPid = 0;
+        return false;
+    }
+
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-
-    if (!ok) {
-        outError = "Terminal launched (PID " + std::to_string(outPid) + ") but injection failed";
-        return false;
-    }
     return true;
 }
 
+// C-06: eject deactivates Ghost in place (all hooks off, DLL kept resident)
+// through the named-event control channel. A remote FreeLibrary is never used:
+// threads inside hook or worker code would crash when the code is unmapped.
 bool EjectProcessByPid(DWORD pid, std::string& outError) {
-    HANDLE h = OpenProcess(
-        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-        PROCESS_VM_READ | PROCESS_VM_OPERATION,
-        FALSE, pid);
-    if (!h) {
-        outError = "Cannot open process " + std::to_string(pid) + " (error " + std::to_string(GetLastError()) + ")";
-        return false;
-    }
-
-    HMODULE mods[1024];
-    DWORD needed = 0;
-    bool found = false;
-    bool unloaded = false;
-
-    if (EnumProcessModulesEx(h, mods, sizeof(mods), &needed, LIST_MODULES_ALL)) {
-        DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 1024);
-        for (DWORD i = 0; i < count; i++) {
-            wchar_t name[MAX_PATH] = {};
-            if (GetModuleBaseNameW(h, mods[i], name, MAX_PATH)) {
-                if (wcsstr(ToLowerWide(name).c_str(), L"ghost_core")) {
-                    found = true;
-                    LPTHREAD_START_ROUTINE freeLib = (LPTHREAD_START_ROUTINE)GetProcAddress(
-                        GetModuleHandleA("kernel32.dll"), "FreeLibrary");
-                    if (!freeLib) {
-                        outError = "FreeLibrary not found";
-                        break;
-                    }
-                    HANDLE t = CreateRemoteThread(h, NULL, 0, freeLib, mods[i], 0, NULL);
-                    if (!t) {
-                        outError = "CreateRemoteThread failed (error " + std::to_string(GetLastError()) + ")";
-                        break;
-                    }
-                    WaitForSingleObject(t, 5000);
-                    DWORD exitCode = 0;
-                    GetExitCodeThread(t, &exitCode);
-                    CloseHandle(t);
-                    unloaded = (exitCode != 0);
-                    if (!unloaded) {
-                        outError = "FreeLibrary returned FALSE";
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    CloseHandle(h);
-
-    if (!found) {
+    if (!IsDllLoadedW(pid, L"ghost_core")) {
         outError = "ghost_core not loaded in PID " + std::to_string(pid);
         return false;
     }
-    return unloaded;
+    if (ghostctl::IsDeactivated(pid)) return true;  // already ejected
+    switch (ghostctl::RequestStop(pid, 5000)) {
+    case ghostctl::Result::Ok:
+        return true;
+    case ghostctl::Result::Timeout:
+        outError = "PID " + std::to_string(pid) + " did not acknowledge the eject request within 5 s";
+        return false;
+    default:
+        outError = "PID " + std::to_string(pid) +
+                   " has no Ghost control channel (older core DLL, sandboxed or elevated process); "
+                   "restart the process to remove the proxy";
+        return false;
+    }
 }
 
 bool TerminateProcessByPid(DWORD pid, std::string& outError) {

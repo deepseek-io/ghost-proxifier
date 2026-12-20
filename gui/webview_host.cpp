@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <atomic>
 #include <thread>
 
@@ -9,6 +10,20 @@
 #include "webview_host.h"
 #include "backend.h"
 #include "process_manager.h"
+
+// G-10: the only origin allowed to host the UI and talk to the backend.
+static const wchar_t kAppOrigin[] = L"https://app.ghost.local/";
+
+static bool StartsWithI(const wchar_t* s, const wchar_t* prefix) {
+    if (!s || !prefix) return false;
+    size_t n = wcslen(prefix);
+    return _wcsnicmp(s, prefix, n) == 0;
+}
+
+static bool IsTrustedAppUri(const wchar_t* uri) {
+    // blob: URLs created by the page itself (CSV export) carry the app origin.
+    return StartsWithI(uri, kAppOrigin) || StartsWithI(uri, L"blob:https://app.ghost.local/");
+}
 
 // ---- Lightweight COM callback helpers (no WIL/WRL dependency) ----
 
@@ -86,6 +101,14 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* /*sender*/, ICoreWebView2WebMessageReceivedEventArgs* args) override {
         if (!m_host || !args) return S_OK;
+
+        // G-10: only the bundled UI may drive the backend (inject, terminate, ...).
+        LPWSTR source = nullptr;
+        if (FAILED(args->get_Source(&source)) || !source) return S_OK;
+        bool trusted = StartsWithI(source, kAppOrigin);
+        CoTaskMemFree(source);
+        if (!trusted) return S_OK;
+
         LPWSTR rawMsg = nullptr;
         if (FAILED(args->get_WebMessageAsJson(&rawMsg)) || !rawMsg) return S_OK;
         std::wstring msg(rawMsg);
@@ -127,12 +150,88 @@ private:
     WebViewHost* m_host;
 };
 
+// G-10: keep the top-level frame on the bundled UI. Anything else is cancelled.
+class NavigationStartingHandler : public ICoreWebView2NavigationStartingEventHandler {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2NavigationStartingEventHandler)) {
+            *ppv = static_cast<ICoreWebView2NavigationStartingEventHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = --m_ref;
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* /*sender*/, ICoreWebView2NavigationStartingEventArgs* args) override {
+        if (!args) return S_OK;
+        LPWSTR uri = nullptr;
+        bool allow = false;
+        if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            allow = IsTrustedAppUri(uri);
+            CoTaskMemFree(uri);
+        }
+        if (!allow) args->put_Cancel(TRUE);
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> m_ref{ 1 };
+};
+
+// G-10: never let the page spawn extra WebView windows. http(s) links are
+// handed to the user's default browser instead.
+class NewWindowRequestedHandler : public ICoreWebView2NewWindowRequestedEventHandler {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2NewWindowRequestedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2NewWindowRequestedEventHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = --m_ref;
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* /*sender*/, ICoreWebView2NewWindowRequestedEventArgs* args) override {
+        if (!args) return S_OK;
+        args->put_Handled(TRUE);  // suppress the new window
+        LPWSTR uri = nullptr;
+        if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            if (StartsWithI(uri, L"https://") || StartsWithI(uri, L"http://")) {
+                ShellExecuteW(NULL, L"open", uri, NULL, NULL, SW_SHOWNORMAL);
+            }
+            CoTaskMemFree(uri);
+        }
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> m_ref{ 1 };
+};
+
 // ---- WebViewHost implementation ----
 
 WebViewHost::WebViewHost(HWND hwnd, Backend* backend)
     : m_hwnd(hwnd), m_backend(backend) {}
 
 WebViewHost::~WebViewHost() {
+    // G-06: stop accepting new RPCs and wait for in-flight workers, which use
+    // both `this` and m_backend. main.cpp destroys us before the Backend, so
+    // the Backend stays valid for the whole wait. Bounded to avoid hanging exit.
+    m_closing.store(true);
+    {
+        std::unique_lock<std::mutex> lk(m_inflightMutex);
+        m_inflightCv.wait_for(lk, std::chrono::seconds(15), [this] { return m_inflight == 0; });
+    }
     if (m_webview) {
         m_webview->Release();
         m_webview = nullptr;
@@ -191,7 +290,11 @@ void WebViewHost::OnControllerCreated(HRESULT result, ICoreWebView2Controller* c
         settings->put_AreDefaultContextMenusEnabled(FALSE);
         settings->put_IsStatusBarEnabled(FALSE);
         settings->put_IsZoomControlEnabled(FALSE);
+#ifdef _DEBUG
         settings->put_AreDevToolsEnabled(TRUE);
+#else
+        settings->put_AreDevToolsEnabled(FALSE);  // G-10: no DevTools in release builds
+#endif
         settings->Release();
     }
 
@@ -210,6 +313,16 @@ void WebViewHost::OnControllerCreated(HRESULT result, ICoreWebView2Controller* c
     auto* msgHandler = new WebMessageHandler(this);
     m_webview->add_WebMessageReceived(msgHandler, &token);
     msgHandler->Release();
+
+    EventRegistrationToken navToken = {};
+    auto* navHandler = new NavigationStartingHandler();
+    m_webview->add_NavigationStarting(navHandler, &navToken);
+    navHandler->Release();
+
+    EventRegistrationToken newWinToken = {};
+    auto* newWinHandler = new NewWindowRequestedHandler();
+    m_webview->add_NewWindowRequested(newWinHandler, &newWinToken);
+    newWinHandler->Release();
 
     RECT rc = {};
     GetClientRect(m_hwnd, &rc);
@@ -247,14 +360,50 @@ void WebViewHost::ProcessDispatchQueue() {
     }
 }
 
+// Never throw on invalid UTF-8 coming from UDP telemetry or OS strings.
+static std::string SafeDump(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 void WebViewHost::EmitEvent(const std::string& eventName, const nlohmann::json& payload) {
     if (!m_ready) return;
-    nlohmann::json msg = {
-        {"type", "event"},
-        {"event", eventName},
-        {"data", payload}
+    try {
+        nlohmann::json msg = {
+            {"type", "event"},
+            {"event", eventName},
+            {"data", payload}
+        };
+        EnqueueJsonMessage(SafeDump(msg));
+    } catch (...) {
+        // Dropping one event is preferable to terminating the GUI.
+    }
+}
+
+// Runs one RPC and always produces a response, even if the handler throws.
+static std::string RunRpcSafely(Backend* backend, uint64_t id, const std::string& method, const nlohmann::json& params) {
+    nlohmann::json res;
+    try {
+        res = backend->HandleRpc(method, params);
+    } catch (const std::exception& e) {
+        res = { {"ok", false}, {"error", std::string("Internal error in ") + method + ": " + e.what()} };
+    } catch (...) {
+        res = { {"ok", false}, {"error", std::string("Internal error in ") + method} };
+    }
+    nlohmann::json resp = {
+        {"type", "rpcResponse"},
+        {"id", id},
+        {"result", res}
     };
-    EnqueueJsonMessage(msg.dump());
+    try {
+        return SafeDump(resp);
+    } catch (...) {
+        nlohmann::json fallback = {
+            {"type", "rpcResponse"},
+            {"id", id},
+            {"result", { {"ok", false}, {"error", "Failed to serialize response"} }}
+        };
+        return SafeDump(fallback);
+    }
 }
 
 void WebViewHost::NotifyDroppedFiles(const std::vector<std::wstring>& paths) {
@@ -269,43 +418,76 @@ void WebViewHost::HandleWebMessage(const std::wstring& jsonText, const std::vect
     if (!m_backend) return;
 
     nlohmann::json req;
+    std::string type, method;
+    uint64_t id = 0;
+    nlohmann::json params = nlohmann::json::object();
     try {
         req = nlohmann::json::parse(WideToUtf8(jsonText));
+        if (!req.is_object()) return;
+        if (req.contains("type") && req["type"].is_string()) type = req["type"].get<std::string>();
+        if (type == "dropFiles") {
+            NotifyDroppedFiles(extraFilePaths);
+            return;
+        }
+        if (type != "rpc") return;
+        if (req.contains("id") && req["id"].is_number_unsigned()) id = req["id"].get<uint64_t>();
+        if (req.contains("method") && req["method"].is_string()) method = req["method"].get<std::string>();
+        if (req.contains("params") && req["params"].is_object()) params = req["params"];
     } catch (...) {
         return;
     }
 
-    std::string type = req.value("type", "");
-    if (type == "dropFiles") {
-        NotifyDroppedFiles(extraFilePaths);
-        return;
-    }
-
-    if (type != "rpc") return;
-    uint64_t id = req.value("id", (uint64_t)0);
-    std::string method = req.value("method", "");
-    nlohmann::json params = req.value("params", nlohmann::json::object());
-
     // File picker dialog must run on the UI thread
     if (method == "targets/pickFile") {
-        nlohmann::json res = m_backend->HandleRpc(method, params);
-        nlohmann::json resp = {
-            {"type", "rpcResponse"},
-            {"id", id},
-            {"result", res}
-        };
-        EnqueueJsonMessage(resp.dump());
+        EnqueueJsonMessage(RunRpcSafely(m_backend, id, method, params));
         return;
     }
 
+    if (m_closing.load()) return;
+
+    // Read-only or long-running probes may run concurrently; everything else
+    // mutates state and is serialized (G-08).
+    static const char* const kConcurrentMethods[] = {
+        "state/get", "processes/list", "targets/scanApps", "targets/checkRunning",
+        "diagnostics/run", "upstream/test", "upstream/testAll",
+    };
+    bool serialize = true;
+    for (const char* m : kConcurrentMethods) {
+        if (method == m) { serialize = false; break; }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_inflightMutex);
+        ++m_inflight;
+    }
+    auto finish = [this]() {
+        std::lock_guard<std::mutex> lk(m_inflightMutex);
+        --m_inflight;
+        m_inflightCv.notify_all();
+    };
+
     // Run potentially blocking RPCs (network tests, process scan) off the UI thread
-    std::thread([this, id, method, params]() {
-        nlohmann::json res = m_backend->HandleRpc(method, params);
-        nlohmann::json resp = {
-            {"type", "rpcResponse"},
-            {"id", id},
-            {"result", res}
+    try {
+        std::thread([this, id, method, params, serialize, finish]() {
+            try {
+                std::string out;
+                if (serialize) {
+                    std::lock_guard<std::mutex> lk(m_mutationMutex);
+                    out = RunRpcSafely(m_backend, id, method, params);
+                } else {
+                    out = RunRpcSafely(m_backend, id, method, params);
+                }
+                EnqueueJsonMessage(out);
+            } catch (...) {
+            }
+            finish();
+        }).detach();
+    } catch (...) {
+        finish();
+        nlohmann::json err = {
+            {"type", "rpcResponse"}, {"id", id},
+            {"result", { {"ok", false}, {"error", "Failed to start worker thread"} }}
         };
-        EnqueueJsonMessage(resp.dump());
-    }).detach();
+        EnqueueJsonMessage(SafeDump(err));
+    }
 }

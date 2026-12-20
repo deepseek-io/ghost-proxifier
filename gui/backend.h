@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <nlohmann/json.hpp>
 #include "process_manager.h"
@@ -123,9 +124,9 @@ private:
     void AppendLogLine(const std::string& line);
     void SampleThroughput();
 
-    json BuildDashboardState();
+    json BuildDashboardState(const std::vector<DWORD>& changed = {});
     json BuildProcessListJson(bool injectedOnly);
-    json BuildTargetsJson();
+    json BuildTargetsJson(const std::vector<RunningProcessItem>& running);
 
     void BuildLaunchConfig(const std::string& preferredNodeId, const std::string& dnsMode, bool syncHandshake, bool autoTree, const std::string& guid, ProxyLaunchConfig& outCfg) const;
     UpstreamNode FindUpstreamSnapshot(const std::string& preferredNodeId) const;
@@ -136,6 +137,11 @@ private:
 #endif
 
     mutable std::mutex m_mutex;
+    // G-05: held across snapshot + write in SaveConfig so an older snapshot can
+    // never overwrite a newer one. Lock order: m_saveMutex -> m_mutex.
+    std::mutex m_saveMutex;
+    std::mutex m_dashboardScanMutex;
+    DashboardCache m_dashboardCache;
     DnsSettings m_dns;
     std::vector<UpstreamNode> m_upstreams;
     std::vector<TargetApp> m_targets;
@@ -148,6 +154,7 @@ private:
     std::deque<DnsRecordEntry> m_dnsLogs;
     std::deque<ThroughputPoint> m_throughput;
     uint64_t m_logSeq = 0;
+    uint64_t m_stateRev = 0;  // guarded by m_mutex (G-08)
     uint64_t m_prevTotalUp = 0;
     uint64_t m_prevTotalDown = 0;
     DWORD m_lastSampleTick = 0;
@@ -170,6 +177,12 @@ private:
     std::atomic<bool> m_running{ false };
     std::thread m_telemetryThread;
     std::thread m_watcherThread;
+
+    // G-06: background (detached) workers that touch `this`. The destructor
+    // waits for them so they never run against a destroyed Backend.
+    std::mutex m_bgMutex;
+    std::condition_variable m_bgCv;
+    int m_bgTasks = 0;
     std::function<void(const std::string&, const json&)> m_notifyCb;
     HWND m_mainHwnd = NULL;
 

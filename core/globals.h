@@ -18,6 +18,9 @@
 #include <atomic>
 #include <algorithm>
 #include <ctime>
+#include <chrono>
+#include <deque>
+#include <new>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
@@ -122,6 +125,7 @@ extern char g_CurrentGuid[64];
 extern time_t g_InjectTime;
 extern HMODULE g_hDllModule;
 extern std::atomic<bool> g_Initialized;
+extern std::atomic<bool> g_HooksActive;   // C-06: false while ejected (deactivated in place)
 extern std::atomic<bool> g_ProxyEngineInitialized;
 extern std::mutex g_EngineInitMutex;
 extern std::atomic<int> g_DnsProxyPort;
@@ -152,7 +156,9 @@ enum class ProxyConnState {
     Handshaking,  // handshake in progress on one thread; other threads wait
     Proxied,      // tunnel established; I/O passes through
     Blocked,      // connection must be refused; handle stays open until app closes it
-    Closed        // closesocket observed; in-flight handshakes must abort
+    Closed,       // closesocket observed; in-flight handshakes must abort
+    Direct        // intentionally not proxied (Direct node, target is the proxy itself,
+                  // or an inbound connection from accept); I/O passes through untouched
 };
 
 struct ProxyConnEntry {
@@ -168,7 +174,8 @@ extern std::mutex g_ProxyStateMutex;
 enum class ProxyHandshakeResult {
     NotTracked, // socket has no Ghost connection state
     Proxied,    // tunnel ready; caller may pass I/O through
-    Failed      // I/O must be rejected; WSAGetLastError() is already set
+    Failed,     // I/O must be rejected; WSAGetLastError() is already set
+    PassThrough // socket is tracked as Direct; caller performs real I/O without counting
 };
 
 // --- DNS over TCP Worker ---
@@ -236,10 +243,13 @@ bool GetDomainByRealIp(DWORD net_ip, std::string& domain);
 void NetLog(const char* format, ...);
 void InitLogging();
 DWORD GetParentProcessId();
+bool ConnectWithTimeout(SOCKET s, const sockaddr* addr, int addrLen, DWORD timeoutMs);
 bool SyncSend(SOCKET s, const char* buf, int len);
 bool SyncRecvResponse(SOCKET s, std::string& resp);
 bool IsKnownDoHServer(const char* ip, int port);
 std::string GetDnsName(const char* buf, int& offset, int total_len);
+bool ParseDnsResponse(const char* buf, int len, std::string* firstQuestion,
+    std::vector<DWORD>* aRecords, std::vector<std::string>* aaaaRecords);
 DWORD WINAPI StatsThread(LPVOID);
 
 // config.cpp
@@ -247,17 +257,21 @@ void PerformLazyInitialization();
 void PerformLazyInitializationInternal();
 DWORD WINAPI DelayedInitThread(LPVOID);
 void LoadConfigFromEnv();
-void EnvInjectFromConfig();
+void ScrubGhostEnvFromSelf();
+std::vector<wchar_t> BuildChildEnvironmentBlock(const void* callerEnv, bool callerEnvIsUnicode);
 
 // proxy.cpp
 bool PerformHttpConnect(SOCKET s, const char* ip_str, int port, int family, const std::string& domain);
 bool HasActiveTrackedProxySocket(SOCKET s);
 void RegisterPendingProxy(SOCKET s, PendingProxy&& pp);
 void RemovePendingProxyOnConnectFailure(SOCKET s);
+void RegisterDirectSocket(SOCKET s);
+void RemoveDirectSocketOnConnectFailure(SOCKET s);
 void ClearBlockedProxySocket(SOCKET s);
 void CloseProxySocketState(SOCKET s);
 void MarkQuicRejectedLogged(SOCKET s, bool& firstLog);
 ProxyHandshakeResult EnsureProxyHandshake(SOCKET s);
+void StartBackgroundHandshake(SOCKET s);
 
 // dns.cpp
 DWORD WINAPI DnsProxyThread(LPVOID p);

@@ -12,6 +12,7 @@
 
 #define GHOST_INJECTOR_EXPORTS
 #include "ghost_injector.h"
+#include "ghost_control.h"
 
 static std::wstring GetSiblingExecutablePath(const wchar_t* exeName) {
     wchar_t modulePath[MAX_PATH] = { 0 };
@@ -25,6 +26,19 @@ static std::wstring GetSiblingExecutablePath(const wchar_t* exeName) {
         return exeName;
     }
     return path.substr(0, pos + 1) + exeName;
+}
+
+// C-13: one timeout budget for every injection path. The launcher waits
+// kRemoteLoadTimeoutMs on its remote thread, so we must wait longer on it.
+static const DWORD kRemoteLoadTimeoutMs = 10000;
+static const DWORD kLauncherTimeoutMs   = 15000;
+
+// Exit code only counts once the launcher has really exited; a timed-out
+// wait used to read STILL_ACTIVE and trigger another (elevated) attempt.
+static bool WaitLauncherSucceeded(HANDLE hProcess) {
+    if (WaitForSingleObject(hProcess, kLauncherTimeoutMs) != WAIT_OBJECT_0) return false;
+    DWORD exitCode = 1;
+    return GetExitCodeProcess(hProcess, &exitCode) && exitCode == 0;
 }
 
 static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIsWow64, bool elevated) {
@@ -43,11 +57,9 @@ static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIs
             return false;
         }
 
-        WaitForSingleObject(sei.hProcess, 3000);
-        DWORD exitCode = 1;
-        GetExitCodeProcess(sei.hProcess, &exitCode);
+        bool ok = WaitLauncherSucceeded(sei.hProcess);
         CloseHandle(sei.hProcess);
-        return exitCode == 0;
+        return ok;
     }
 
     std::wstring cmd = L"\"" + launcherPath + L"\" " + params;
@@ -60,12 +72,10 @@ static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIs
         return false;
     }
 
-    WaitForSingleObject(pi.hProcess, 2000);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    bool ok = WaitLauncherSucceeded(pi.hProcess);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    return exitCode == 0;
+    return ok;
 }
 
 static void EnableDebugPrivilege() {
@@ -92,28 +102,21 @@ static bool DirectInjectDllW(DWORD pid, const wchar_t* dllPath) {
         FALSE, pid);
     if (!h) return false;
 
-    void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    // C-18: LoadLibraryW + UTF-16 path (no lossy CP_ACP conversion).
+    void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
     if (!loadLibraryAddr) {
         CloseHandle(h);
         return false;
     }
 
-    // Convert wide path to ANSI for LoadLibraryA
-    int pathLenA = WideCharToMultiByte(CP_ACP, 0, dllPath, -1, NULL, 0, NULL, NULL);
-    if (pathLenA <= 0) {
-        CloseHandle(h);
-        return false;
-    }
-    std::string pathA(pathLenA, '\0');
-    WideCharToMultiByte(CP_ACP, 0, dllPath, -1, &pathA[0], pathLenA, NULL, NULL);
-
-    void* m = VirtualAllocEx(h, NULL, pathLenA, MEM_COMMIT, PAGE_READWRITE);
+    SIZE_T pathBytes = (wcslen(dllPath) + 1) * sizeof(wchar_t);
+    void* m = VirtualAllocEx(h, NULL, pathBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!m) {
         CloseHandle(h);
         return false;
     }
 
-    if (!WriteProcessMemory(h, m, pathA.c_str(), pathLenA, NULL)) {
+    if (!WriteProcessMemory(h, m, dllPath, pathBytes, NULL)) {
         VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
         return false;
@@ -121,13 +124,14 @@ static bool DirectInjectDllW(DWORD pid, const wchar_t* dllPath) {
 
     HANDLE t = CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)loadLibraryAddr, m, 0, NULL);
     if (t) {
-        DWORD waitResult = WaitForSingleObject(t, 3000);
+        DWORD waitResult = WaitForSingleObject(t, kRemoteLoadTimeoutMs);
         DWORD loadResult = 0;
         bool ok = waitResult == WAIT_OBJECT_0 &&
                   GetExitCodeThread(t, &loadResult) &&
                   loadResult != 0;
         CloseHandle(t);
-        VirtualFreeEx(h, m, 0, MEM_RELEASE);
+        // C-13: never free the path while the remote thread may still read it.
+        if (waitResult == WAIT_OBJECT_0) VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
         return ok;
     }
@@ -194,14 +198,27 @@ GHOST_API bool InjectDllW(DWORD pid, const wchar_t* dllPath) {
     IsWow64Process(h, &isWow64);
     CloseHandle(h);
 
-    if (isWow64) {
-        return RunLauncherInjector(pid, dllPath, true, false) ||
-               RunLauncherInjector(pid, dllPath, true, true);
+    // C-13: a "failed" attempt may still have loaded the DLL (slow loader,
+    // truncated 32-bit HMODULE exit code, launcher outliving our wait). Check
+    // before every fallback so we neither inject twice nor raise a needless UAC.
+    const wchar_t* dllName = wcsrchr(dllPath, L'\\');
+    dllName = dllName ? dllName + 1 : dllPath;
+    auto loaded = [&]() { return IsDllLoadedW(pid, dllName); };
+
+    // C-06: an ejected Ghost stays resident but deactivated; re-activate it
+    // (it re-reads ghost_config.ini) instead of loading a second copy.
+    if (ghostctl::IsDeactivated(pid)) {
+        return ghostctl::RequestStart(pid, 5000) == ghostctl::Result::Ok;
     }
 
-    return DirectInjectDllW(pid, dllPath) ||
-           RunLauncherInjector(pid, dllPath, false, false) ||
-           RunLauncherInjector(pid, dllPath, false, true);
+    if (isWow64) {
+        if (RunLauncherInjector(pid, dllPath, true, false) || loaded()) return true;
+        return RunLauncherInjector(pid, dllPath, true, true) || loaded();
+    }
+
+    if (DirectInjectDllW(pid, dllPath) || loaded()) return true;
+    if (RunLauncherInjector(pid, dllPath, false, false) || loaded()) return true;
+    return RunLauncherInjector(pid, dllPath, false, true) || loaded();
 }
 
 GHOST_API int GetInjectedProcessesW(DWORD* pids, int maxCount, const wchar_t* dllName) {
@@ -212,7 +229,8 @@ GHOST_API int GetInjectedProcessesW(DWORD* pids, int maxCount, const wchar_t* dl
     int count = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (IsDllLoadedW(pe.th32ProcessID, dllName)) {
+            if (IsDllLoadedW(pe.th32ProcessID, dllName) &&
+                !ghostctl::IsDeactivated(pe.th32ProcessID)) {
                 if (count < maxCount) {
                     pids[count] = pe.th32ProcessID;
                 }

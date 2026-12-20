@@ -37,28 +37,22 @@ int wmain(int argc, wchar_t* argv[]) {
     HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     if (!h) return 2;
 
-    void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    // C-18: LoadLibraryW with the UTF-16 path. The ANSI round-trip broke any
+    // install path containing characters outside the system code page.
+    void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
     if (!loadLibraryAddr) {
         CloseHandle(h);
         return 3;
     }
 
-    // Convert wide path to ANSI for LoadLibraryA
-    int pathLenA = WideCharToMultiByte(CP_ACP, 0, dllPath, -1, NULL, 0, NULL, NULL);
-    if (pathLenA <= 0) {
-        CloseHandle(h);
-        return 3;
-    }
-    void* m = VirtualAllocEx(h, NULL, pathLenA, MEM_COMMIT, PAGE_READWRITE);
+    SIZE_T pathBytes = (wcslen(dllPath) + 1) * sizeof(wchar_t);
+    void* m = VirtualAllocEx(h, NULL, pathBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!m) {
         CloseHandle(h);
         return 4;
     }
 
-    std::string pathA(pathLenA, '\0');
-    WideCharToMultiByte(CP_ACP, 0, dllPath, -1, &pathA[0], pathLenA, NULL, NULL);
-
-    if (!WriteProcessMemory(h, m, pathA.c_str(), pathLenA, NULL)) {
+    if (!WriteProcessMemory(h, m, dllPath, pathBytes, NULL)) {
         VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
         return 5;
@@ -66,15 +60,19 @@ int wmain(int argc, wchar_t* argv[]) {
 
     HANDLE t = CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)loadLibraryAddr, m, 0, NULL);
     if (t) {
+        // C-13: keep in sync with the callers' launcher wait (15 s), which
+        // must stay longer than this.
         DWORD waitResult = WaitForSingleObject(t, 10000);
         DWORD loadResult = 0;
         bool ok = waitResult == WAIT_OBJECT_0 &&
                   GetExitCodeThread(t, &loadResult) &&
                   loadResult != 0;
         CloseHandle(t);
-        VirtualFreeEx(h, m, 0, MEM_RELEASE);
+        // Still running: the remote LoadLibraryW may yet read the path, so the
+        // buffer is deliberately leaked instead of freed under its feet.
+        if (waitResult == WAIT_OBJECT_0) VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
-        return ok ? 0 : 8;
+        return ok ? 0 : (waitResult == WAIT_TIMEOUT ? 9 : 8);
     }
 
     VirtualFreeEx(h, m, 0, MEM_RELEASE);

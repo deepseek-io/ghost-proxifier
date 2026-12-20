@@ -7,6 +7,40 @@ std::mutex g_ProxyStateMutex;
 // Sockets whose per-datagram QUIC rejection was already logged (cleared on close)
 static std::unordered_set<SOCKET> g_QuicLoggedSockets;
 
+// --- ScopedSocketIoTimeout: bound blocking I/O during a handshake ---
+// On a blocking socket real_send/real_recv never return WSAEWOULDBLOCK, so the
+// select() timeouts in SyncSend/SyncRecv* never apply and an unresponsive proxy
+// would hang the caller forever. Temporarily cap SO_RCVTIMEO/SO_SNDTIMEO and
+// restore the application's values afterwards. A shorter app timeout is kept.
+// (Non-blocking sockets ignore these options and keep using select().)
+struct ScopedSocketIoTimeout {
+    SOCKET s;
+    DWORD oldRcv = 0, oldSnd = 0;
+    bool restoreRcv = false, restoreSnd = false;
+    ScopedSocketIoTimeout(SOCKET sock, DWORD ms) : s(sock) {
+        int len = sizeof(DWORD);
+        if (getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&oldRcv, &len) == 0 &&
+            (oldRcv == 0 || oldRcv > ms)) {
+            restoreRcv = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms)) == 0;
+        }
+        len = sizeof(DWORD);
+        if (getsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&oldSnd, &len) == 0 &&
+            (oldSnd == 0 || oldSnd > ms)) {
+            restoreSnd = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms)) == 0;
+        }
+    }
+    ~ScopedSocketIoTimeout() {
+        int savedErr = WSAGetLastError();
+        if (restoreRcv) setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&oldRcv, sizeof(oldRcv));
+        if (restoreSnd) setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&oldSnd, sizeof(oldSnd));
+        WSASetLastError(savedErr);
+    }
+    ScopedSocketIoTimeout(const ScopedSocketIoTimeout&) = delete;
+    ScopedSocketIoTimeout& operator=(const ScopedSocketIoTimeout&) = delete;
+};
+
+static const DWORD kHandshakeIoTimeoutMs = 5000;
+
 static bool SyncRecvExact(SOCKET s, char* out, int len) {
     int got = 0;
     while (got < len) {
@@ -182,6 +216,7 @@ static bool PerformSocks5Connect(
 
 // --- PerformHttpConnect: HTTP CONNECT or SOCKS5 tunnel through proxy ---
 bool PerformHttpConnect(SOCKET s, const char* ip_str, int port, int family, const std::string& domain) {
+    ScopedSocketIoTimeout ioTimeout(s, kHandshakeIoTimeoutMs); // C-08
     std::string proxyType;
     std::string proxyIP;
     int proxyPort;
@@ -280,6 +315,37 @@ void RegisterPendingProxy(SOCKET s, PendingProxy&& pp) {
     g_ProxyConnStates[s] = std::move(entry);
 }
 
+// Mark a socket as intentionally not proxied (Direct node, connection to the
+// proxy itself, or an inbound accepted connection). The I/O gate then passes
+// its traffic through instead of classifying it as a pre-existing bypass.
+// Replaces any stale entry from an older handle generation.
+void RegisterDirectSocket(SOCKET s) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    auto it = g_ProxyConnStates.find(s);
+    if (it != g_ProxyConnStates.end()) {
+        auto old = it->second;
+        if (old->state == ProxyConnState::Direct) return;
+        if (old->state == ProxyConnState::Proxied) g_activeConns--;
+        old->state = ProxyConnState::Closed;
+        old->pending = PendingProxy{};
+        old->cv.notify_all();
+    }
+    auto entry = std::make_shared<ProxyConnEntry>();
+    entry->state = ProxyConnState::Direct;
+    g_ProxyConnStates[s] = std::move(entry);
+}
+
+// Undo RegisterDirectSocket when the direct connect failed synchronously.
+void RemoveDirectSocketOnConnectFailure(SOCKET s) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    auto it = g_ProxyConnStates.find(s);
+    if (it != g_ProxyConnStates.end() && it->second->state == ProxyConnState::Direct) {
+        it->second->state = ProxyConnState::Closed;
+        it->second->cv.notify_all();
+        g_ProxyConnStates.erase(it);
+    }
+}
+
 // Called when the redirected real_connect/ConnectEx/WSAConnect to the proxy
 // failed synchronously. Removes only the Pending entry created for this attempt.
 void RemovePendingProxyOnConnectFailure(SOCKET s) {
@@ -309,11 +375,27 @@ void ClearBlockedProxySocket(SOCKET s) {
 // Remove all Ghost state for a closing socket. Called from hook_closesocket
 // before the real closesocket so a reused handle value never inherits old state.
 void CloseProxySocketState(SOCKET s) {
-    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    std::unique_lock<std::mutex> lock(g_ProxyStateMutex);
     g_QuicLoggedSockets.erase(s);
     auto it = g_ProxyConnStates.find(s);
     if (it == g_ProxyConnStates.end()) return;
     auto entry = it->second;
+    if (entry->state == ProxyConnState::Handshaking) {
+        // C-21: another thread is doing handshake I/O on this handle. If the
+        // real closesocket ran now, the handle value could be reused by a new
+        // socket and receive our CONNECT bytes. Wait (bounded: every handshake
+        // step has a 5 s cap) for the handshake thread to finish first.
+        entry->cv.wait_for(lock, std::chrono::seconds(12),
+            [&entry] { return entry->state != ProxyConnState::Handshaking; });
+        it = g_ProxyConnStates.find(s);
+        if (it == g_ProxyConnStates.end() || it->second != entry) {
+            entry->cv.notify_all();
+            return;
+        }
+    }
+    // Never NetLog while holding g_ProxyStateMutex: NetLog's send() goes through
+    // hook_send -> GateSocketIo, which takes this same (non-recursive) mutex.
+    bool timedOut = (entry->state == ProxyConnState::Handshaking);
     if (entry->state == ProxyConnState::Proxied) {
         g_activeConns--;
     }
@@ -321,6 +403,11 @@ void CloseProxySocketState(SOCKET s) {
     entry->pending = PendingProxy{};
     g_ProxyConnStates.erase(it);
     entry->cv.notify_all();
+    lock.unlock();
+    if (timedOut) {
+        NetLog("[Proxy] closesocket(%llu) waited 12s for an in-flight handshake; closing anyway",
+            (unsigned long long)s);
+    }
 }
 
 void MarkQuicRejectedLogged(SOCKET s, bool& firstLog) {
@@ -386,6 +473,7 @@ static bool PerformPendingHandshakeIo(SOCKET s, const PendingProxy& pp, int& lat
 
     // Send any initial data captured from ConnectEx
     if (ok && !pp.initial_data.empty()) {
+        ScopedSocketIoTimeout ioTimeout(s, kHandshakeIoTimeoutMs);
         if (!SyncSend(s, pp.initial_data.data(), (int)pp.initial_data.size())) {
             ok = false;
         }
@@ -414,6 +502,9 @@ ProxyHandshakeResult EnsureProxyHandshake(SOCKET s) {
         for (;;) {
             if (entry->state == ProxyConnState::Proxied) {
                 return ProxyHandshakeResult::Proxied;
+            }
+            if (entry->state == ProxyConnState::Direct) {
+                return ProxyHandshakeResult::PassThrough;
             }
             if (entry->state == ProxyConnState::Blocked) {
                 WSASetLastError(entry->blockedError);
@@ -472,4 +563,67 @@ ProxyHandshakeResult EnsureProxyHandshake(SOCKET s) {
     NetLog("[Proxy] Handshake OK: %s:%d | %s (latency %dms)",
         pp.target_ip.c_str(), pp.target_port, pp.domain.c_str(), latencyMs);
     return ProxyHandshakeResult::Proxied;
+}
+
+// --- C-07: proactive handshake for non-blocking connects ---
+// With a non-blocking socket the app waits for readiness via select/WSAPoll/
+// WSAEventSelect instead of calling send/recv, so the lazy handshake in the
+// I/O gate never runs for server-speaks-first protocols (SMTP, FTP, POP3...).
+// After a WSAEWOULDBLOCK redirect we therefore run the handshake on a helper
+// thread. Any app I/O issued meanwhile waits in EnsureProxyHandshake.
+static std::atomic<int> g_BgHandshakeCount{ 0 };
+static const int kMaxBgHandshakes = 256;
+
+struct BgHandshakeArg {
+    SOCKET s;
+    std::weak_ptr<ProxyConnEntry> entry;
+    HMODULE self;
+};
+
+static DWORD WINAPI BackgroundHandshakeThread(LPVOID param) {
+    BgHandshakeArg* arg = (BgHandshakeArg*)param;
+    HMODULE self = arg->self;
+    bool stillOurs = false;
+    {
+        std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+        auto e = arg->entry.lock();
+        auto it = g_ProxyConnStates.find(arg->s);
+        stillOurs = e && it != g_ProxyConnStates.end() && it->second == e &&
+                    e->state == ProxyConnState::Pending;
+    }
+    // Only the entry registered by this connect is handshaken; a closed or
+    // reused handle is left alone.
+    if (stillOurs) EnsureProxyHandshake(arg->s);
+    delete arg;
+    g_BgHandshakeCount--;
+    if (self) FreeLibraryAndExitThread(self, 0);
+    return 0;
+}
+
+void StartBackgroundHandshake(SOCKET s) {
+    std::shared_ptr<ProxyConnEntry> entry;
+    {
+        std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+        auto it = g_ProxyConnStates.find(s);
+        if (it == g_ProxyConnStates.end() || it->second->state != ProxyConnState::Pending) return;
+        entry = it->second;
+    }
+    if (++g_BgHandshakeCount > kMaxBgHandshakes) {
+        // Too many in flight: fall back to the lazy handshake on first I/O.
+        g_BgHandshakeCount--;
+        return;
+    }
+    // Hold a module reference so the DLL cannot be unloaded under the thread.
+    HMODULE self = NULL;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        (LPCWSTR)&BackgroundHandshakeThread, &self);
+    BgHandshakeArg* arg = new (std::nothrow) BgHandshakeArg{ s, entry, self };
+    HANDLE h = arg ? CreateThread(NULL, 0, BackgroundHandshakeThread, arg, 0, NULL) : NULL;
+    if (!h) {
+        delete arg;
+        if (self) FreeLibrary(self);
+        g_BgHandshakeCount--;
+        return;
+    }
+    CloseHandle(h);
 }

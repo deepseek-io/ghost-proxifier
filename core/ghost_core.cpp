@@ -1,13 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "globals.h"
+#include "ghost_control.h"
 
 // ============================================================================
 // Forward declarations from other modules
 // ============================================================================
 extern void LoadConfigFromEnv();
 extern void InitSharedDnsCache();
-extern void EnvInjectFromConfig();
+extern void ScrubGhostEnvFromSelf();
 extern void InstallSocketHooks();
 extern void InstallDnsHooks();
 extern void NetLog(const char* format, ...);
@@ -36,6 +37,54 @@ DnsQuery_A_t              real_DnsQuery_A = NULL;
 DnsFree_t                 real_DnsFree = NULL;
 DnsQueryEx_t              real_DnsQueryEx = NULL;
 WSAIoctl_t                real_WSAIoctl = NULL;
+
+// ============================================================================
+// C-06: in-place deactivate / re-activate (see ghost_control.h)
+// ============================================================================
+std::atomic<bool> g_HooksActive{ false };
+
+static DWORD WINAPI GhostControlThread(LPVOID) {
+    // Pin the module: eject never unloads it (threads may still be executing
+    // hook or worker code), and a legacy remote FreeLibrary becomes harmless.
+    HMODULE pinned = NULL;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        (LPCWSTR)&GhostControlThread, &pinned);
+
+    const DWORD pid = GetCurrentProcessId();
+    wchar_t name[64];
+    ghostctl::EventName(ghostctl::Kind::Stop, pid, name, 64);
+    HANDLE stop = CreateEventW(NULL, FALSE, FALSE, name);
+    ghostctl::EventName(ghostctl::Kind::Start, pid, name, 64);
+    HANDLE start = CreateEventW(NULL, FALSE, FALSE, name);
+    ghostctl::EventName(ghostctl::Kind::Inactive, pid, name, 64);
+    HANDLE inactive = CreateEventW(NULL, TRUE, FALSE, name);
+    if (!stop || !start || !inactive) {
+        DWORD err = GetLastError();
+        if (stop) CloseHandle(stop);
+        if (start) CloseHandle(start);
+        if (inactive) CloseHandle(inactive);
+        NetLog("[Ctl] control channel unavailable (error %lu); eject is not supported in this process", err);
+        return 0;
+    }
+
+    for (;;) {
+        if (WaitForSingleObject(stop, INFINITE) != WAIT_OBJECT_0) break;
+        MH_DisableHook(MH_ALL_HOOKS);
+        g_HooksActive = false;
+        ResetEvent(start);      // drop any stale re-activate request
+        SetEvent(inactive);     // ack to the ejector
+        NetLog("[Ctl] Ghost deactivated (hooks disabled, DLL kept resident)");
+
+        if (WaitForSingleObject(start, INFINITE) != WAIT_OBJECT_0) break;
+        LoadConfigFromEnv();    // env was scrubbed -> re-reads ghost_config.ini
+        MH_EnableHook(MH_ALL_HOOKS);
+        g_HooksActive = true;
+        ResetEvent(stop);       // drop any stale deactivate request
+        ResetEvent(inactive);   // ack to the injector
+        NetLog("[Ctl] Ghost re-activated");
+    }
+    return 0;
+}
 
 // ============================================================================
 // SetupThreadInternal: resolve function pointers, install MinHook hooks
@@ -105,6 +154,7 @@ void SetupThreadInternal() {
     // Start DNS proxy thread early so g_DnsProxyPort is ready before hooks fire
     InitSharedDnsCache();
     MH_EnableHook(MH_ALL_HOOKS);
+    g_HooksActive = true;
     g_Initialized = true;
 
     extern DWORD WINAPI DnsProxyThread(LPVOID);
@@ -116,8 +166,13 @@ void SetupThreadInternal() {
     // Close pre-existing QUIC (UDP 443) sockets so Chrome/Edge fall back to TCP.
     //BreakExistingConnections();
 
-    // Export config to env vars so child processes inherit proxy settings.
-    EnvInjectFromConfig();
+    // C-20: drop GHOST_* (incl. the proxy password) from our own environment so
+    // ordinary children do not inherit it; auto-injected children receive an
+    // explicit block from the CreateProcess hooks.
+    ScrubGhostEnvFromSelf();
+
+    // C-06: control channel for in-place eject / re-activation.
+    if (HANDLE hc = CreateThread(NULL, 0, GhostControlThread, NULL, 0, NULL)) CloseHandle(hc);
 
     char imagePath[MAX_PATH] = "";
     GetModuleFileNameA(NULL, imagePath, MAX_PATH);

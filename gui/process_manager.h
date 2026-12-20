@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include <set>
 #include <string>
 #include <vector>
+#include "dashboard_cache.h"
 
 struct RunningProcessItem {
     DWORD pid = 0;
@@ -12,6 +14,12 @@ struct RunningProcessItem {
     std::wstring windowTitle;
     bool is64Bit = true;
     bool injected = false;
+    ULONGLONG creationTicks = 0;
+};
+
+struct DashboardInterest {
+    std::set<std::wstring> names;
+    std::set<DWORD> terminals, heartbeats, changed;
 };
 
 struct ProxyLaunchConfig {
@@ -54,6 +62,8 @@ std::wstring GetExeDirectory();
 std::wstring GetFileNameFromPath(const std::wstring& path);
 
 std::vector<RunningProcessItem> EnumerateProcessesDetailed();
+std::vector<RunningProcessItem> EnumerateDashboardProcesses(
+    const DashboardInterest& interest, DashboardCache& cache);
 std::vector<DWORD> CollectProcessTree(DWORD rootPid);
 
 bool IsPid64Bit(DWORD pid);

@@ -66,6 +66,8 @@
       pg.classList.toggle('active', pg.id === 'page-' + pageName);
     });
     hideContextMenu();
+    // Hidden pages are not refreshed by ticks (G-09); bring this one up to date.
+    if (appState) renderPage(pageName);
   }
 
   document.getElementById('btnToggleSidebar').addEventListener('click', () => {
@@ -688,8 +690,37 @@
     document.getElementById('setLogLevel').value = s.logLevel || 'info';
   }
 
+  // G-09: per-second ticks only re-render what is on screen. Hidden pages are
+  // rendered when the user switches to them (see switchPage).
+  let lastStaticDomLang = null;
+
+  function activePageName() {
+    const pg = document.querySelector('.page.active');
+    return pg ? pg.id.replace(/^page-/, '') : 'processes';
+  }
+
+  function renderPage(name) {
+    switch (name) {
+      case 'processes': renderTargets(); break;
+      case 'upstream': renderUpstreams(); break;
+      case 'dns': renderDnsPage(); break;
+      case 'traffic': renderTrafficPage(); break;
+      case 'settings': renderSettingsPage(); break;
+      default: break;
+    }
+  }
+
+  function applyStaticDomIfNeeded(force) {
+    if (!window.GhostI18n) return;
+    const lang = window.GhostI18n.getLang();
+    if (force || lang !== lastStaticDomLang) {
+      window.GhostI18n.applyStaticDom();
+      lastStaticDomLang = lang;
+    }
+  }
+
   function renderAll() {
-    if (window.GhostI18n) window.GhostI18n.applyStaticDom();
+    applyStaticDomIfNeeded(true);
     renderSidebarAndPill();
     renderTargets();
     renderUpstreams();
@@ -698,14 +729,26 @@
     renderSettingsPage();
   }
 
+  function renderVisible() {
+    applyStaticDomIfNeeded(false);
+    renderSidebarAndPill();
+    renderPage(activePageName());
+  }
+
   function applyState(state) {
     if (!state) return;
+    // G-08: responses and ticks can arrive out of order; never let an older
+    // snapshot overwrite a newer one.
+    if (appState && typeof appState.rev === 'number' && typeof state.rev === 'number' &&
+        state.rev < appState.rev) {
+      return;
+    }
     appState = state;
     processEvents = recentProcessEvents(state);
     if (window.GhostI18n && state.settings && state.settings.language) {
       window.GhostI18n.setLang(state.settings.language);
     }
-    renderAll();
+    renderVisible();
   }
 
   // ---- Context Menu & Submenus ----
@@ -1114,7 +1157,13 @@
     document.getElementById('upAddrInput').value = existing ? existing.addr : '';
     document.getElementById('upTypeSelect').value = existing ? (existing.type || 'Mixed') : 'Mixed';
     document.getElementById('upUserInput').value = existing ? (existing.username || '') : '';
-    document.getElementById('upPassInput').value = existing ? (existing.password || '') : '';
+    // G-10: the stored password is never sent to the UI. Leave the field empty;
+    // an empty value on save means "keep the current password".
+    const passInput = document.getElementById('upPassInput');
+    passInput.value = '';
+    const passPhKey = (existing && existing.hasPassword) ? 'modal.up.passKeepPh' : 'modal.up.credPh';
+    passInput.dataset.i18nPh = passPhKey;
+    passInput.placeholder = tr(passPhKey);
     document.getElementById('upAutoCheckSwitch').checked = existing ? !!existing.autoCheck : false;
     document.getElementById('btnUpDelete').classList.toggle('hidden', !existing);
     document.getElementById('upstreamModalBackdrop').classList.remove('hidden');
@@ -1618,7 +1667,8 @@
     const password = document.getElementById('upPassInput').value;
     const autoCheck = document.getElementById('upAutoCheckSwitch').checked;
     if (!name || !addr) { showToast(tr('toast.needNodeFields'), true); return; }
-    const payload = { name, type, addr, username, password, autoCheck };
+    const payload = { name, type, addr, username, autoCheck };
+    if (password) payload.password = password;  // empty = keep existing (G-10)
     const res = editingUpstreamId
       ? await rpc('upstream/update', { id: editingUpstreamId, ...payload })
       : await rpc('upstream/add', payload);
