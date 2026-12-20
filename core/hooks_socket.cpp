@@ -4,6 +4,50 @@
 // Socket Hook Implementations
 // ============================================================================
 
+// --- IsLoopbackSockaddr: 127.0.0.0/8, ::1 and v4-mapped 127/8 ---
+static bool IsLoopbackSockaddr(const sockaddr* sa) {
+    if (!sa) return false;
+    if (sa->sa_family == AF_INET) {
+        const sockaddr_in* p4 = (const sockaddr_in*)sa;
+        return (ntohl(p4->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const sockaddr_in6* p6 = (const sockaddr_in6*)sa;
+        if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+            DWORD a4 = 0;
+            memcpy(&a4, (const char*)&p6->sin6_addr + 12, 4);
+            return (ntohl(a4) >> 24) == 127;
+        }
+        return IN6_IS_ADDR_LOOPBACK(&p6->sin6_addr) != 0;
+    }
+    return false;
+}
+
+// --- IsProxySockaddr: peer address/port matches the configured upstream proxy ---
+static bool IsProxySockaddr(const sockaddr_storage& peer, const std::string& proxyIP, int proxyPort) {
+    if (peer.ss_family == AF_INET) {
+        const sockaddr_in* p4 = (const sockaddr_in*)&peer;
+        in_addr configured = {};
+        if (inet_pton(AF_INET, proxyIP.c_str(), &configured) != 1) return false;
+        return p4->sin_addr.s_addr == configured.s_addr && ntohs(p4->sin_port) == proxyPort;
+    }
+    if (peer.ss_family == AF_INET6) {
+        const sockaddr_in6* p6 = (const sockaddr_in6*)&peer;
+        if (ntohs(p6->sin6_port) != proxyPort) return false;
+        in_addr a4 = {};
+        if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+            memcpy(&a4, (const char*)&p6->sin6_addr + 12, 4);
+            in_addr configured = {};
+            if (inet_pton(AF_INET, proxyIP.c_str(), &configured) != 1) return false;
+            return a4.s_addr == configured.s_addr;
+        }
+        in6_addr configured6 = {};
+        if (inet_pton(AF_INET6, proxyIP.c_str(), &configured6) != 1) return false;
+        return memcmp(&p6->sin6_addr, &configured6, sizeof(in6_addr)) == 0;
+    }
+    return false;
+}
+
 // --- IsNonProxyExternalTcpSocket: check if a socket is a TCP socket connected ---
 // --- to an external address (not localhost, not proxy). Used to block pre-    ---
 // --- existing connections that bypass the proxy.                               ---
@@ -19,24 +63,7 @@ static bool IsNonProxyExternalTcpSocket(SOCKET s) {
     if (getpeername(s, (sockaddr*)&peer, &plen) != 0) return false;
 
     // Allow localhost
-    if (peer.ss_family == AF_INET) {
-        sockaddr_in* p4 = (sockaddr_in*)&peer;
-        if (p4->sin_addr.s_addr == inet_addr("127.0.0.1")) return false;
-    } else if (peer.ss_family == AF_INET6) {
-        sockaddr_in6* p6 = (sockaddr_in6*)&peer;
-        if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
-            struct in_addr addr4;
-            memcpy(&addr4, (char*)&p6->sin6_addr + 12, 4);
-            if (addr4.s_addr == inet_addr("127.0.0.1")) return false;
-        } else {
-            // Check for ::1
-            bool is_loopback = true;
-            for (int i = 0; i < 15; i++) {
-                if (p6->sin6_addr.u.Byte[i] != 0) { is_loopback = false; break; }
-            }
-            if (is_loopback && p6->sin6_addr.u.Byte[15] == 1) return false;
-        }
-    }
+    if (IsLoopbackSockaddr((const sockaddr*)&peer)) return false;
 
     // Allow connections to the proxy itself
     std::string proxyIP;
@@ -46,13 +73,22 @@ static bool IsNonProxyExternalTcpSocket(SOCKET s) {
         proxyIP = g_Config.ProxyIP;
         proxyPort = g_Config.ProxyPort;
     }
-    if (peer.ss_family == AF_INET) {
-        sockaddr_in* p4 = (sockaddr_in*)&peer;
-        if (p4->sin_addr.s_addr == inet_addr(proxyIP.c_str()) && ntohs(p4->sin_port) == proxyPort)
-            return false;
-    }
+    if (IsProxySockaddr(peer, proxyIP, proxyPort)) return false;
 
     return true; // External TCP socket, not proxy
+}
+
+// --- IsConnectedQuicSocket: connected UDP socket whose peer port is 443 ---
+static bool IsConnectedQuicSocket(SOCKET s) {
+    int type = 0, optlen = sizeof(type);
+    if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen) != 0 || type != SOCK_DGRAM) return false;
+    sockaddr_storage peer;
+    int plen = sizeof(peer);
+    if (getpeername(s, (sockaddr*)&peer, &plen) != 0) return false;
+    int port = 0;
+    if (peer.ss_family == AF_INET) port = ntohs(((sockaddr_in*)&peer)->sin_port);
+    else if (peer.ss_family == AF_INET6) port = ntohs(((sockaddr_in6*)&peer)->sin6_port);
+    return port == 443;
 }
 
 // --- Traffic counter helpers: wrap real_* calls and increment global stats ---
@@ -83,23 +119,74 @@ static inline int ProxyWSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount
     return ret;
 }
 
+// --- Unified I/O gate for send/WSASend/recv/WSARecv ---
+// Never closes application-owned handles. Blocked connections stay tracked as
+// Blocked so every subsequent I/O call is refused until the app closes it.
+enum class SocketGate { PassThrough, Proxied, Reject };
+
+static SocketGate GateSocketIo(SOCKET s, const char* op) {
+    for (;;) {
+        ProxyHandshakeResult hs = EnsureProxyHandshake(s);
+        if (hs == ProxyHandshakeResult::Proxied) return SocketGate::Proxied;
+        if (hs == ProxyHandshakeResult::Failed) return SocketGate::Reject;
+
+        // Untracked socket: it bypassed connect hooks (pre-existing before
+        // injection). Classify without touching the handle.
+        int blockErr = 0;
+        const char* reason = nullptr;
+        if (IsNonProxyExternalTcpSocket(s)) {
+            blockErr = WSAECONNRESET;
+            reason = "pre-existing non-proxy TCP connection";
+        } else if (IsConnectedQuicSocket(s)) {
+            blockErr = WSAENETUNREACH;
+            reason = "pre-existing QUIC UDP/443 connection";
+        } else {
+            return SocketGate::PassThrough;
+        }
+
+        bool inserted = false;
+        bool retry = false;
+        {
+            std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+            auto it = g_ProxyConnStates.find(s);
+            if (it == g_ProxyConnStates.end()) {
+                auto entry = std::make_shared<ProxyConnEntry>();
+                entry->state = ProxyConnState::Blocked;
+                entry->blockedError = blockErr;
+                g_ProxyConnStates.emplace(s, std::move(entry));
+                inserted = true;
+            } else {
+                // Another thread registered/changed state for this socket
+                // concurrently; re-evaluate through the state machine.
+                retry = true;
+            }
+        }
+        if (retry) continue;
+        if (inserted) {
+            NetLog("[Proxy] Blocked socket %llu in %s (%s): refusing I/O with WSA error %d; handle left open for app to close",
+                (unsigned long long)s, op, reason, blockErr);
+        }
+        WSASetLastError(blockErr);
+        return SocketGate::Reject;
+    }
+}
+
 BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
     PVOID lpSendBuffer, DWORD dwSendDataLength,
     LPDWORD lpBytesSent, LPOVERLAPPED lpOverlapped) {
     if (!g_Initialized) return real_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLength, lpBytesSent, lpOverlapped);
     PerformLazyInitialization();
+    ClearBlockedProxySocket(s);
     if (name && (name->sa_family == AF_INET || name->sa_family == AF_INET6)) {
         char ip[INET6_ADDRSTRLEN] = { 0 };
         int port = 0;
-        bool is_local = false;
+        bool is_local = IsLoopbackSockaddr(name);
         std::string domain = "";
         if (name->sa_family == AF_INET) {
             sockaddr_in* t = (sockaddr_in*)name;
             port = ntohs(t->sin_port);
             inet_ntop(AF_INET, &(t->sin_addr), ip, INET_ADDRSTRLEN);
             GetDomainByRealIp(t->sin_addr.s_addr, domain);
-            if (t->sin_addr.s_addr == inet_addr("127.0.0.1"))
-                is_local = true;
         }
         else {
             sockaddr_in6* t = (sockaddr_in6*)name;
@@ -111,8 +198,6 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
             }
             else {
                 inet_ntop(AF_INET6, &(t->sin6_addr), ip, INET6_ADDRSTRLEN);
-                if (strcmp(ip, "::1") == 0)
-                    is_local = true;
             }
         }
         std::string proxyIP;
@@ -125,16 +210,18 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
             nodeName = g_Config.NodeName;
         }
         if (!is_local && port != proxyPort && nodeName != "Direct") {
+            if (HasActiveTrackedProxySocket(s)) {
+                WSASetLastError(WSAEISCONN);
+                return FALSE;
+            }
             NetLog("[Proxy] ConnectEx: %s:%d | %s", ip, port, domain.c_str());
             // Save target info + initial data for deferred handshake
             PendingProxy pp = { ip, port, name->sa_family, domain, {} };
             if (lpSendBuffer && dwSendDataLength > 0) {
                 pp.initial_data.assign((char*)lpSendBuffer, (char*)lpSendBuffer + dwSendDataLength);
             }
-            {
-                std::lock_guard<std::mutex> lock(g_PendingMutex);
-                g_PendingProxySockets[s] = std::move(pp);
-            }
+            DWORD initialLen = (DWORD)pp.initial_data.size();
+            RegisterPendingProxy(s, std::move(pp));
             // Redirect ConnectEx to proxy, suppress initial data (will be sent after handshake)
             sockaddr_storage p;
             memset(&p, 0, sizeof(p));
@@ -163,22 +250,26 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
             }
 
             BOOL res = real_ConnectEx(s, (const sockaddr*)&p, p_len, NULL, 0, lpBytesSent, lpOverlapped);
-            if (!res && WSAGetLastError() != ERROR_IO_PENDING) {
-                NetLog("[Proxy] ConnectEx to proxy failed: %d (Family: %d)", WSAGetLastError(), name->sa_family);
+            int err = WSAGetLastError();
+            if (!res && err != ERROR_IO_PENDING) {
+                NetLog("[Proxy] ConnectEx to proxy failed: %d (Family: %d)", err, name->sa_family);
+                RemovePendingProxyOnConnectFailure(s);
+                WSASetLastError(err);
                 return FALSE;
             }
 
             bool sync = false;
             { std::lock_guard<std::mutex> lock(g_ConfigMutex); sync = g_Config.SyncHandshake; }
             if (sync) {
-                if (CompletePendingHandshake(s)) {
-                    if (lpBytesSent) *lpBytesSent = (DWORD)pp.initial_data.size();
+                if (EnsureProxyHandshake(s) == ProxyHandshakeResult::Proxied) {
+                    if (lpBytesSent) *lpBytesSent = initialLen;
                     return TRUE;
                 } else {
                     WSASetLastError(WSAECONNRESET);
                     return FALSE;
                 }
             }
+            WSASetLastError(err);
             return res;
         }
     }
@@ -190,18 +281,17 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
     LPWSABUF lpCallerData, LPWSABUF lpCalleeData,
     LPQOS lpSQOS, LPQOS lpGQOS) {
     if (!g_Initialized) return real_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+    ClearBlockedProxySocket(s);
     if (name && (name->sa_family == AF_INET || name->sa_family == AF_INET6)) {
         char ip[INET6_ADDRSTRLEN] = { 0 };
         int port = 0;
-        bool is_local = false;
+        bool is_local = IsLoopbackSockaddr(name);
         std::string domain = "";
         if (name->sa_family == AF_INET) {
             sockaddr_in* t = (sockaddr_in*)name;
             port = ntohs(t->sin_port);
             inet_ntop(AF_INET, &(t->sin_addr), ip, INET_ADDRSTRLEN);
             GetDomainByRealIp(t->sin_addr.s_addr, domain);
-            if (t->sin_addr.s_addr == inet_addr("127.0.0.1"))
-                is_local = true;
         }
         else {
             sockaddr_in6* t = (sockaddr_in6*)name;
@@ -213,8 +303,6 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
             }
             else {
                 inet_ntop(AF_INET6, &(t->sin6_addr), ip, INET6_ADDRSTRLEN);
-                if (strcmp(ip, "::1") == 0)
-                    is_local = true;
             }
         }
         if (IsKnownDoHServer(ip, port)) {
@@ -234,6 +322,10 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
         }
 
         if (!is_local && port != proxyPort && nodeName != "Direct") {
+            if (HasActiveTrackedProxySocket(s)) {
+                WSASetLastError(WSAEISCONN);
+                return SOCKET_ERROR;
+            }
             // Check if socket is already connected to avoid 10056 (WSAEISCONN)
             sockaddr_storage peer;
             int plen = sizeof(peer);
@@ -243,10 +335,7 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
 
             NetLog("[Proxy] WSAConnect: %s:%d (Family: %d) | %s", ip, port, name->sa_family, domain.c_str());
             // Save target info for deferred HTTP CONNECT handshake
-            {
-                std::lock_guard<std::mutex> lock(g_PendingMutex);
-                g_PendingProxySockets[s] = { ip, port, name->sa_family, domain, {} };
-            }
+            RegisterPendingProxy(s, PendingProxy{ ip, port, name->sa_family, domain, {} });
             // Redirect connect to proxy (keep original socket blocking mode)
             sockaddr_storage p;
             memset(&p, 0, sizeof(p));
@@ -275,21 +364,25 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
             }
 
             int res = real_WSAConnect(s, (const sockaddr*)&p, p_len, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
-            if (res == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
-                NetLog("[Proxy] WSAConnect to proxy failed: %d (Family: %d)", WSAGetLastError(), name->sa_family);
+            int err = WSAGetLastError();
+            if (res == SOCKET_ERROR && err != WSAEWOULDBLOCK) {
+                NetLog("[Proxy] WSAConnect to proxy failed: %d (Family: %d)", err, name->sa_family);
+                RemovePendingProxyOnConnectFailure(s);
+                WSASetLastError(err);
                 return res;
             }
 
             bool sync = false;
             { std::lock_guard<std::mutex> lock(g_ConfigMutex); sync = g_Config.SyncHandshake; }
             if (sync) {
-                if (CompletePendingHandshake(s)) {
+                if (EnsureProxyHandshake(s) == ProxyHandshakeResult::Proxied) {
                     return 0;
                 } else {
                     WSASetLastError(WSAECONNRESET);
                     return SOCKET_ERROR;
                 }
             }
+            WSASetLastError(err);
             return res;
         }
     }
@@ -300,10 +393,11 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
 int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
     if (!g_Initialized) return real_connect(s, name, namelen);
     PerformLazyInitialization();
+    ClearBlockedProxySocket(s);
     if (name && (name->sa_family == AF_INET || name->sa_family == AF_INET6)) {
         char ip[INET6_ADDRSTRLEN] = { 0 };
         int port = 0;
-        bool is_local = false;
+        bool is_local = IsLoopbackSockaddr(name);
         std::string domain = "";
 
         std::string proxyIP;
@@ -338,8 +432,6 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
                 WSASetLastError(WSAENETUNREACH);
                 return SOCKET_ERROR;
             }
-            if (t->sin_addr.s_addr == inet_addr("127.0.0.1"))
-                is_local = true;
         }
         else {
             sockaddr_in6* t = (sockaddr_in6*)name;
@@ -351,8 +443,6 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             }
             else {
                 inet_ntop(AF_INET6, &(t->sin6_addr), ip, INET6_ADDRSTRLEN);
-                if (strcmp(ip, "::1") == 0)
-                    is_local = true;
             }
         }
         if (IsKnownDoHServer(ip, port)) {
@@ -361,12 +451,13 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             return SOCKET_ERROR;
         }
         if (!is_local && port != proxyPort && nodeName != "Direct") {
+            if (HasActiveTrackedProxySocket(s)) {
+                WSASetLastError(WSAEISCONN);
+                return SOCKET_ERROR;
+            }
             NetLog("[Proxy] connect: %s:%d (Family: %d) | %s", ip, port, name->sa_family, domain.c_str());
             // Save target info for deferred HTTP CONNECT handshake
-            {
-                std::lock_guard<std::mutex> lock(g_PendingMutex);
-                g_PendingProxySockets[s] = { ip, port, name->sa_family, domain, {} };
-            }
+            RegisterPendingProxy(s, PendingProxy{ ip, port, name->sa_family, domain, {} });
             // Redirect connect to proxy (keep original socket blocking mode)
             sockaddr_storage p;
             memset(&p, 0, sizeof(p));
@@ -395,84 +486,43 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             }
 
             int res = real_connect(s, (const sockaddr*)&p, p_len);
-            if (res == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
-                NetLog("[Proxy] connect to proxy failed: %d (Family: %d)", WSAGetLastError(), name->sa_family);
+            int err = WSAGetLastError();
+            if (res == SOCKET_ERROR && err != WSAEWOULDBLOCK) {
+                NetLog("[Proxy] connect to proxy failed: %d (Family: %d)", err, name->sa_family);
+                RemovePendingProxyOnConnectFailure(s);
+                WSASetLastError(err);
                 return res;
             }
 
             bool sync = false;
             { std::lock_guard<std::mutex> lock(g_ConfigMutex); sync = g_Config.SyncHandshake; }
             if (sync) {
-                if (CompletePendingHandshake(s)) {
+                if (EnsureProxyHandshake(s) == ProxyHandshakeResult::Proxied) {
                     return 0;
                 } else {
                     WSASetLastError(WSAECONNRESET);
                     return SOCKET_ERROR;
                 }
             }
+            WSASetLastError(err);
             return res;
         }
     }
     return real_connect(s, name, namelen);
 }
 
-// --- Lazy handshake send hooks ---
+// --- Unified send/recv hooks ---
+// On a blocked or failed-handshake socket each entry point returns SOCKET_ERROR
+// with the recorded Winsock error and leaves the handle alive so the app can
+// close it normally. Overlapped calls fail synchronously before submitting any
+// operation, so no completion notification is queued for rejected I/O.
 int WINAPI hook_send(SOCKET s, const char* buf, int len, int flags) {
     if (!g_Initialized) return real_send(s, buf, len, flags);
-
-    // Fast path: already completed proxy handshake
-    {
-        std::lock_guard<std::mutex> lock(g_ProxyCompletedMutex);
-        if (g_ProxyCompletedSockets.count(s)) {
-            return ProxySend(s, buf, len, flags);
-        }
+    switch (GateSocketIo(s, "send")) {
+    case SocketGate::Reject:  return SOCKET_ERROR;
+    case SocketGate::Proxied: return ProxySend(s, buf, len, flags);
+    default:                  return real_send(s, buf, len, flags);
     }
-
-    // Check if this socket has a pending handshake
-    bool hasPending = false;
-    {
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        hasPending = g_PendingProxySockets.count(s) > 0;
-    }
-
-    if (hasPending) {
-        // Complete the handshake (adds to g_ProxyCompletedSockets on success)
-        if (!CompletePendingHandshake(s)) {
-            WSASetLastError(WSAECONNRESET);
-            return SOCKET_ERROR;
-        }
-        return ProxySend(s, buf, len, flags);
-    }
-
-    // Socket is not pending and not completed — close external TCP to force reconnect
-    if (IsNonProxyExternalTcpSocket(s)) {
-        NetLog("[Proxy] Closing non-proxy socket to force reconnect");
-        real_closesocket(s);
-        WSASetLastError(WSAECONNRESET);
-        return SOCKET_ERROR;
-    }
-
-    // Block QUIC on connected UDP sockets (pre-existing before injection)
-    {
-        int type = 0, optlen = sizeof(type);
-        if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen) == 0 && type == SOCK_DGRAM) {
-            sockaddr_storage peer;
-            int plen = sizeof(peer);
-            if (getpeername(s, (sockaddr*)&peer, &plen) == 0) {
-                int port = 0;
-                if (peer.ss_family == AF_INET) port = ntohs(((sockaddr_in*)&peer)->sin_port);
-                else if (peer.ss_family == AF_INET6) port = ntohs(((sockaddr_in6*)&peer)->sin6_port);
-                if (port == 443) {
-                    NetLog("[QUIC] Closing connected QUIC socket (send) to force TCP fallback");
-                    real_closesocket(s);
-                    WSASetLastError(WSAENETUNREACH);
-                    return SOCKET_ERROR;
-                }
-            }
-        }
-    }
-
-    return real_send(s, buf, len, flags);
 }
 
 int WINAPI hook_WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
@@ -480,173 +530,29 @@ int WINAPI hook_WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
     LPWSAOVERLAPPED lpOverlapped,
     LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
     if (!g_Initialized) return real_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
-
-    // Fast path: already completed proxy handshake
-    {
-        std::lock_guard<std::mutex> lock(g_ProxyCompletedMutex);
-        if (g_ProxyCompletedSockets.count(s)) {
-            return ProxyWSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
-        }
+    switch (GateSocketIo(s, "WSASend")) {
+    case SocketGate::Reject:  return SOCKET_ERROR;
+    case SocketGate::Proxied: return ProxyWSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
+    default:                  return real_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
     }
-
-    // Check if this socket has a pending handshake
-    bool hasPending = false;
-    {
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        hasPending = g_PendingProxySockets.count(s) > 0;
-    }
-
-    if (hasPending) {
-        if (!CompletePendingHandshake(s)) {
-            WSASetLastError(WSAECONNRESET);
-            return SOCKET_ERROR;
-        }
-        return ProxyWSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
-    }
-
-    // Block pre-existing external TCP sockets
-    if (IsNonProxyExternalTcpSocket(s)) {
-        NetLog("[Proxy] Closing non-proxy socket (WSASend) to force reconnect");
-        real_closesocket(s);
-        WSASetLastError(WSAECONNRESET);
-        return SOCKET_ERROR;
-    }
-
-    // Block QUIC on connected UDP sockets (pre-existing before injection)
-    {
-        int type = 0, optlen = sizeof(type);
-        if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen) == 0 && type == SOCK_DGRAM) {
-            sockaddr_storage peer;
-            int plen = sizeof(peer);
-            if (getpeername(s, (sockaddr*)&peer, &plen) == 0) {
-                int port = 0;
-                if (peer.ss_family == AF_INET) port = ntohs(((sockaddr_in*)&peer)->sin_port);
-                else if (peer.ss_family == AF_INET6) port = ntohs(((sockaddr_in6*)&peer)->sin6_port);
-                if (port == 443) {
-                    NetLog("[QUIC] Closing connected QUIC socket (WSASend) to force TCP fallback");
-                    real_closesocket(s);
-                    WSASetLastError(WSAENETUNREACH);
-                    return SOCKET_ERROR;
-                }
-            }
-        }
-    }
-
-    return real_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
 }
 
 int WINAPI hook_recv(SOCKET s, char* buf, int len, int flags) {
     if (!g_Initialized) return real_recv(s, buf, len, flags);
-
-    // Fast path: already completed proxy handshake
-    {
-        std::lock_guard<std::mutex> lock(g_ProxyCompletedMutex);
-        if (g_ProxyCompletedSockets.count(s)) {
-            return ProxyRecv(s, buf, len, flags);
-        }
+    switch (GateSocketIo(s, "recv")) {
+    case SocketGate::Reject:  return SOCKET_ERROR;
+    case SocketGate::Proxied: return ProxyRecv(s, buf, len, flags);
+    default:                  return real_recv(s, buf, len, flags);
     }
-
-    // Check if this socket has a pending handshake
-    bool hasPending = false;
-    {
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        hasPending = g_PendingProxySockets.count(s) > 0;
-    }
-
-    if (hasPending) {
-        if (!CompletePendingHandshake(s)) {
-            WSASetLastError(WSAECONNRESET);
-            return SOCKET_ERROR;
-        }
-        return ProxyRecv(s, buf, len, flags);
-    }
-
-    // Block pre-existing external TCP sockets
-    if (IsNonProxyExternalTcpSocket(s)) {
-        NetLog("[Proxy] Closing non-proxy socket (recv) to force reconnect");
-        real_closesocket(s);
-        WSASetLastError(WSAECONNRESET);
-        return SOCKET_ERROR;
-    }
-
-    // Block QUIC on connected UDP sockets (pre-existing before injection)
-    {
-        int type = 0, optlen = sizeof(type);
-        if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen) == 0 && type == SOCK_DGRAM) {
-            sockaddr_storage peer;
-            int plen = sizeof(peer);
-            if (getpeername(s, (sockaddr*)&peer, &plen) == 0) {
-                int port = 0;
-                if (peer.ss_family == AF_INET) port = ntohs(((sockaddr_in*)&peer)->sin_port);
-                else if (peer.ss_family == AF_INET6) port = ntohs(((sockaddr_in6*)&peer)->sin6_port);
-                if (port == 443) {
-                    NetLog("[QUIC] Closing QUIC socket (recv) to force TCP fallback");
-                    real_closesocket(s);
-                    WSASetLastError(WSAENETUNREACH);
-                    return SOCKET_ERROR;
-                }
-            }
-        }
-    }
-
-    return real_recv(s, buf, len, flags);
 }
 
 int WINAPI hook_WSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesRecvd, LPDWORD lpFlags, LPWSAOVERLAPPED lpOverlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
     if (!g_Initialized) return real_WSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
-
-    // Fast path: already completed proxy handshake
-    {
-        std::lock_guard<std::mutex> lock(g_ProxyCompletedMutex);
-        if (g_ProxyCompletedSockets.count(s)) {
-            return ProxyWSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
-        }
+    switch (GateSocketIo(s, "WSARecv")) {
+    case SocketGate::Reject:  return SOCKET_ERROR;
+    case SocketGate::Proxied: return ProxyWSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
+    default:                  return real_WSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
     }
-
-    // Check if this socket has a pending handshake
-    bool hasPending = false;
-    {
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        hasPending = g_PendingProxySockets.count(s) > 0;
-    }
-
-    if (hasPending) {
-        if (!CompletePendingHandshake(s)) {
-            WSASetLastError(WSAECONNRESET);
-            return SOCKET_ERROR;
-        }
-        return ProxyWSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
-    }
-
-    // Block pre-existing external TCP sockets
-    if (IsNonProxyExternalTcpSocket(s)) {
-        NetLog("[Proxy] Closing non-proxy socket (WSARecv) to force reconnect");
-        real_closesocket(s);
-        WSASetLastError(WSAECONNRESET);
-        return SOCKET_ERROR;
-    }
-
-    // Block QUIC on connected UDP sockets (pre-existing before injection)
-    {
-        int type = 0, optlen = sizeof(type);
-        if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &optlen) == 0 && type == SOCK_DGRAM) {
-            sockaddr_storage peer;
-            int plen = sizeof(peer);
-            if (getpeername(s, (sockaddr*)&peer, &plen) == 0) {
-                int port = 0;
-                if (peer.ss_family == AF_INET) port = ntohs(((sockaddr_in*)&peer)->sin_port);
-                else if (peer.ss_family == AF_INET6) port = ntohs(((sockaddr_in6*)&peer)->sin6_port);
-                if (port == 443) {
-                    NetLog("[QUIC] Closing QUIC socket (WSARecv) to force TCP fallback");
-                    real_closesocket(s);
-                    WSASetLastError(WSAENETUNREACH);
-                    return SOCKET_ERROR;
-                }
-            }
-        }
-    }
-
-    return real_WSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
 }
 
 int WINAPI hook_sendto(SOCKET s, const char* buf, int len, int flags,
@@ -665,10 +571,15 @@ int WINAPI hook_sendto(SOCKET s, const char* buf, int len, int flags,
         if (to->sa_family == AF_INET) target_port = ntohs(((sockaddr_in*)to)->sin_port);
         else target_port = ntohs(((sockaddr_in6*)to)->sin6_port);
 
-        // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP
+        // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP.
+        // Reject this datagram only; never close the app-owned handle here.
         if (target_port == 443) {
-            NetLog("[QUIC] hook_sendto: Closing QUIC socket to force TCP fallback");
-            real_closesocket(s);
+            bool firstLog = false;
+            MarkQuicRejectedLogged(s, firstLog);
+            if (firstLog) {
+                NetLog("[QUIC] Blocking QUIC sendto on socket %llu (handle left open) to force TCP fallback",
+                    (unsigned long long)s);
+            }
             WSASetLastError(WSAENETUNREACH);
             return SOCKET_ERROR;
         }
@@ -717,10 +628,15 @@ int WINAPI hook_WSASendTo(
     if (lpTo && lpTo->sa_family == AF_INET && dnsProxyPort > 0 && dnsMode == "dot") {
         int target_port = ntohs(((sockaddr_in*)lpTo)->sin_port);
 
-        // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP
+        // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP.
+        // Reject this datagram only; never close the app-owned handle here.
         if (target_port == 443) {
-            NetLog("[QUIC] hook_WSASendTo: Closing QUIC socket to force TCP fallback");
-            real_closesocket(s);
+            bool firstLog = false;
+            MarkQuicRejectedLogged(s, firstLog);
+            if (firstLog) {
+                NetLog("[QUIC] Blocking QUIC WSASendTo on socket %llu (handle left open) to force TCP fallback",
+                    (unsigned long long)s);
+            }
             WSASetLastError(WSAENETUNREACH);
             return SOCKET_ERROR;
         }
@@ -877,16 +793,9 @@ int WINAPI hook_WSARecvFrom(
 
 int WINAPI hook_closesocket(SOCKET s) {
     if (!g_Initialized) return real_closesocket ? real_closesocket(s) : 0;
-    {
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        g_PendingProxySockets.erase(s);
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_ProxyCompletedMutex);
-        if (g_ProxyCompletedSockets.erase(s) > 0) {
-            g_activeConns--;
-        }
-    }
+    // Clear Ghost state before the real close so a reused handle value can
+    // never inherit a Pending/Proxied/Blocked entry from the previous socket.
+    CloseProxySocketState(s);
     return real_closesocket(s);
 }
 

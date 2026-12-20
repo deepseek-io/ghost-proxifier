@@ -17,6 +17,12 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "shell32.lib")
 
+// Use the same epoch for process creation and log receipt, including across midnight.
+static uint64_t FileTimeToUnixMs(ULONGLONG ticks) {
+    constexpr ULONGLONG epoch = 116444736000000000ULL;
+    return ticks > epoch ? (ticks - epoch) / 10000ULL : 0;
+}
+
 static std::string CurrentTimeHMS() {
     std::time_t now = std::time(nullptr);
     std::tm tmNow = {};
@@ -391,6 +397,10 @@ void Backend::ParseStatsPacket(const std::string& msg) {
 
 void Backend::AppendLogLine(const std::string& line) {
     LogEntry entry;
+    FILETIME received{};
+    GetSystemTimeAsFileTime(&received);
+    entry.receivedMs = FileTimeToUnixMs(
+        (static_cast<ULONGLONG>(received.dwHighDateTime) << 32) | received.dwLowDateTime);
     entry.seq = ++m_logSeq;
     entry.time = CurrentTimeHMS();
     entry.text = line;
@@ -533,62 +543,107 @@ void Backend::TelemetryLoop() {
 void Backend::WatcherLoop() {
     while (m_running) {
         Sleep(500);
-        std::vector<std::pair<DWORD, TargetApp>> checks;
+
+        // Snapshot active watched roots; drop roots whose target disappeared
+        // or whose smart tracking was turned off.
+        struct RootCheck {
+            DWORD rootPid = 0;
+            TargetApp target;
+        };
+        std::vector<RootCheck> checks;
+        std::vector<std::pair<DWORD, std::string>> droppedRoots;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            for (const auto& w : m_watchedRoots) {
+            for (auto it = m_watchedRoots.begin(); it != m_watchedRoots.end();) {
+                const TargetApp* found = nullptr;
                 for (const auto& t : m_targets) {
-                    if (t.id == w.targetId && t.autoTree) {
-                        checks.emplace_back(w.rootPid, t);
-                        break;
-                    }
+                    if (t.id == it->targetId) { found = &t; break; }
                 }
+                if (!found || !found->autoTree) {
+                    droppedRoots.emplace_back(it->rootPid, found ? found->name : it->targetId);
+                    it = m_watchedRoots.erase(it);
+                    continue;
+                }
+                checks.push_back({ it->rootPid, *found });
+                ++it;
             }
+        }
+        for (const auto& dropped : droppedRoots) {
+            AppendLogLine("[Watch] Stopped tracking PID " + std::to_string(dropped.first) +
+                " for " + dropped.second + " (smart tracking disabled)");
         }
         if (checks.empty()) continue;
 
         for (const auto& item : checks) {
-            DWORD rootPid = item.first;
+            DWORD rootPid = item.rootPid;
             HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, rootPid);
-            if (!h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
-                if (h) CloseHandle(h);
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_watchedRoots.erase(
-                    std::remove_if(m_watchedRoots.begin(), m_watchedRoots.end(),
-                        [rootPid](const WatchedRoot& r) { return r.rootPid == rootPid; }),
-                    m_watchedRoots.end());
+            bool rootAlive = h && WaitForSingleObject(h, 0) != WAIT_OBJECT_0;
+            if (h) CloseHandle(h);
+            if (!rootAlive) {
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_watchedRoots.erase(
+                        std::remove_if(m_watchedRoots.begin(), m_watchedRoots.end(),
+                            [rootPid](const WatchedRoot& r) { return r.rootPid == rootPid; }),
+                        m_watchedRoots.end());
+                }
+                AppendLogLine("[Watch] Root PID " + std::to_string(rootPid) +
+                    " exited; stopped tracking for " + item.target.name);
                 continue;
             }
-            CloseHandle(h);
 
             std::vector<DWORD> tree = CollectProcessTree(rootPid);
+            std::map<DWORD, ULONGLONG> currentPids;
+            for (DWORD cpid : tree) {
+                ULONGLONG ct = 0;
+                GetProcessCreationTimeTicks(cpid, ct);
+                currentPids[cpid] = ct;
+            }
+
             std::vector<DWORD> toInject;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 for (auto& w : m_watchedRoots) {
-                    if (w.rootPid == rootPid) {
-                        for (DWORD cpid : tree) {
-                            if (w.knownPids.find(cpid) == w.knownPids.end()) {
-                                w.knownPids.insert(cpid);
-                                toInject.push_back(cpid);
-                            }
-                        }
-                        break;
+                    if (w.rootPid != rootPid) continue;
+                    // Prune exited PIDs and entries whose PID was reused by a new process.
+                    for (auto kit = w.knownPids.begin(); kit != w.knownPids.end();) {
+                        auto cur = currentPids.find(kit->first);
+                        bool gone = (cur == currentPids.end());
+                        bool reused = !gone && kit->second != 0 && cur->second != 0 &&
+                                      kit->second != cur->second;
+                        if (gone || reused) kit = w.knownPids.erase(kit);
+                        else ++kit;
                     }
+                    for (const auto& kv : currentPids) {
+                        auto known = w.knownPids.find(kv.first);
+                        bool sameProcess = known != w.knownPids.end() &&
+                            (known->second == 0 || kv.second == 0 || known->second == kv.second);
+                        if (!sameProcess) {
+                            w.knownPids[kv.first] = kv.second;
+                            toInject.push_back(kv.first);
+                        }
+                    }
+                    break;
                 }
             }
 
-            if (!toInject.empty()) {
-                ProxyLaunchConfig lcfg;
-                BuildLaunchConfig(item.second.nodeId, item.second.dnsMode, item.second.syncHandshake, item.second.id, lcfg);
+            if (toInject.empty()) continue;
+            ProxyLaunchConfig lcfg;
+            BuildLaunchConfig(item.target.nodeId, item.target.dnsMode,
+                item.target.syncHandshake, item.target.autoTree,
+                item.target.id, lcfg);
 
-                for (DWORD cpid : toInject) {
-                    if (!IsPidInjected(cpid)) {
-                        std::string err;
-                        if (InjectProcessByPid(cpid, lcfg, err)) {
-                            AppendLogLine("[Watch] Auto-injected child PID " + std::to_string(cpid) + " for " + item.second.name);
-                        }
-                    }
+            for (DWORD cpid : toInject) {
+                if (IsPidInjected(cpid)) continue; // already taken over by core CreateProcess hook
+                std::string childName = WideToUtf8(GetProcessImageName(cpid));
+                if (childName.empty()) childName = "unknown";
+                std::string err;
+                if (InjectProcessByPid(cpid, lcfg, err)) {
+                    AppendLogLine("[Watch] Auto-injected child PID " + std::to_string(cpid) +
+                        " (" + childName + ") for " + item.target.name);
+                } else {
+                    AppendLogLine("[Watch] Auto-inject failed for child PID " + std::to_string(cpid) +
+                        " (" + childName + ") for " + item.target.name + ": " + err);
                 }
             }
         }
@@ -755,6 +810,7 @@ void Backend::BuildLaunchConfig(
     const std::string& preferredNodeId,
     const std::string& dnsMode,
     bool syncHandshake,
+    bool autoTree,
     const std::string& guid,
     ProxyLaunchConfig& outCfg) const {
     UpstreamNode node = FindUpstreamSnapshot(preferredNodeId);
@@ -775,6 +831,7 @@ void Backend::BuildLaunchConfig(
         outCfg.dnsMode = dnsMode.empty() ? (m_dns.enabled ? "dot" : "system") : dnsMode;
     }
     outCfg.syncHandshake = syncHandshake;
+    outCfg.autoTree = autoTree;
     outCfg.guid = guid;
 }
 
@@ -1022,6 +1079,12 @@ json Backend::BuildProcessListJson(bool injectedOnly) {
 
 json Backend::BuildDashboardState() {
     auto running = EnumerateProcessesDetailed();
+    std::map<DWORD, uint64_t> createdMs;
+    for (const auto& proc : running) {
+        ULONGLONG ticks = 0;
+        if (proc.injected && GetProcessCreationTimeTicks(proc.pid, ticks))
+            createdMs.emplace(proc.pid, FileTimeToUnixMs(ticks));
+    }
 
     uint64_t totalUp = 0, totalDown = 0;
     int totalConns = 0, injectedCount = 0;
@@ -1047,6 +1110,7 @@ json Backend::BuildDashboardState() {
             }
             injectedProcs.push_back({
                 {"pid", p.pid},
+                {"createdMs", createdMs[p.pid]},
                 {"name", WideToUtf8(p.name)},
                 {"path", WideToUtf8(p.fullPath)},
                 {"arch", p.is64Bit ? "x64" : "x86"},
@@ -1101,6 +1165,7 @@ json Backend::BuildDashboardState() {
     for (const auto& l : m_logs) {
         logsArr.push_back({
             {"seq", l.seq},
+            {"receivedMs", l.receivedMs},
             {"time", l.time},
             {"tag", l.tag},
             {"text", l.text}
@@ -1737,7 +1802,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
         ProxyLaunchConfig lcfg;
-        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.id, lcfg);
+        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.autoTree, app.id, lcfg);
 
         DWORD pid = 0;
         std::string err;
@@ -1746,11 +1811,13 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
 
         if (app.autoTree && pid > 0) {
+            ULONGLONG rootCreation = 0;
+            GetProcessCreationTimeTicks(pid, rootCreation);
             std::lock_guard<std::mutex> lock(m_mutex);
             WatchedRoot wr;
             wr.rootPid = pid;
             wr.targetId = app.id;
-            wr.knownPids.insert(pid);
+            wr.knownPids[pid] = rootCreation;
             m_watchedRoots.push_back(std::move(wr));
         }
 
@@ -1771,7 +1838,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
         ProxyLaunchConfig lcfg;
-        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.id, lcfg);
+        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.autoTree, app.id, lcfg);
 
         std::string targetLower = ToLowerAscii(app.path);
         std::string targetNameLower = ToLowerAscii(WideToUtf8(GetFileNameFromPath(Utf8ToWide(app.path))));
@@ -1872,7 +1939,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         if (pid == 0) return { {"ok", false}, {"error", "Invalid PID"} };
 
         ProxyLaunchConfig lcfg;
-        BuildLaunchConfig("", "", false, "", lcfg);
+        BuildLaunchConfig("", "", false, false, "", lcfg);
 
         std::vector<DWORD> pids = { pid };
         if (tree) {
@@ -1909,7 +1976,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
     if (method == "processes/openTerminal") {
         bool usePs = params.value("powershell", false);
         ProxyLaunchConfig lcfg;
-        BuildLaunchConfig("", "", false, "", lcfg);
+        BuildLaunchConfig("", "", false, false, "", lcfg);
         DWORD pid = 0;
         std::string err;
         bool ok = LaunchProxyTerminal(usePs, lcfg, pid, err);

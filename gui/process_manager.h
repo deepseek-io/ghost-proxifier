@@ -25,6 +25,7 @@ struct ProxyLaunchConfig {
     int dnsPort = 53;
     std::string dnsMode = "dot";
     bool syncHandshake = false;
+    bool autoTree = false; // smart mode: core suspends + injects child processes
     int logPort = 0;
     int statsPort = 45002;
     std::string guid;
@@ -57,6 +58,8 @@ std::vector<DWORD> CollectProcessTree(DWORD rootPid);
 
 bool IsPid64Bit(DWORD pid);
 bool IsPidInjected(DWORD pid);
+std::wstring GetProcessImageName(DWORD pid);
+bool GetProcessCreationTimeTicks(DWORD pid, ULONGLONG& outCreationTick);
 bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg);
 
 // Inject into an already-running process (cross-arch safe via ghost_launcher)

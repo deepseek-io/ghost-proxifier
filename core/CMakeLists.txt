@@ -6,6 +6,7 @@ set(CORE_SOURCES
     shellcode.cpp
     hooks_socket.cpp
     hooks_dns.cpp
+    hooks_process.cpp
     injector.cpp
     proxy.cpp
     dns.cpp

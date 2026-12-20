@@ -223,7 +223,41 @@
     `;
   }
 
+  // Only use kernel events received during this process lifetime. Old hosts
+  // without timestamps can still report injection, but not handshake results.
+  function recentProcessEvents(state) {
+    const starts = new Map((state.injectedProcesses || []).map(p => [p.pid, p.createdMs]));
+    const events = new Map();
+    for (const log of state.logs || []) {
+      const match = /^\[\d+\.\d+\] \[(\d+):\d+\] (.+)$/.exec(log.text);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const start = starts.get(pid);
+      if (!start || !(log.receivedMs > start)) continue;
+      const body = match[2];
+      let key;
+      if (body.startsWith('[Init] stable core initialized.')) key = 'initialized';
+      else if (body.startsWith('[Proxy] Handshake OK:')) key = 'handshakeOk';
+      else if (body.startsWith('[Proxy] Handshake FAILED:')) key = 'handshakeFailed';
+      else if (body.startsWith('[Proxy] Blocked socket ')) key = 'blocked';
+      if (key) events.set(pid, { key, time: log.time });
+    }
+    return events;
+  }
+
+  let processEvents = new Map();
+  function instanceBadge(pid, injected) {
+    const event = injected && processEvents.get(pid);
+    const key = event?.key || (injected ? 'badgeInjected' : 'badgeUninjected');
+    const color = key === 'handshakeOk' ? 'green'
+      : key === 'handshakeFailed' || key === 'blocked' ? 'red' : 'gray';
+    const time = event?.time ? ' title="' + escapeHtml(event.time) + '"' : '';
+    return `<span class="badge badge-${color}"${time}>${escapeHtml(tr('detail.' + key))}</span>`;
+  }
+
   function renderDetailPanel() {
+    const tracking = document.getElementById('homeTreePill');
+    tracking.classList.add('hidden');
     const split = document.getElementById('workspaceSplit');
     const panel = document.getElementById('detailPanel');
     const cfgInteractive = document.getElementById('detailInteractiveConfig');
@@ -247,7 +281,7 @@
       document.getElementById('detailNode').textContent = appState?.activeUpstream?.name || tr('detail.followGlobal');
       document.getElementById('detailDns').textContent = appState?.dns?.enabled ? tr('detail.dnsDot') : tr('detail.dnsSystem');
       document.getElementById('detailSync').textContent = tr('detail.syncOffLong');
-      document.getElementById('detailTree').textContent = tr('detail.treeOnLong');
+      document.getElementById('detailTree').textContent = tr('detail.treeOffLong');
       document.getElementById('detailInstCount').textContent = String(terms.length);
 
       const listEl = document.getElementById('detailInstList');
@@ -256,6 +290,7 @@
         : terms.map(tm => `
           <div class="inst-item">
             <span>${escapeHtml(tm.name)} (PID ${tm.pid})</span>
+            ${instanceBadge(tm.pid, tm.injected)}
             <button class="btn danger-ghost small-btn" data-kill-pid="${tm.pid}">${escapeHtml(tr('common.kill'))}</button>
           </div>
         `).join('');
@@ -324,6 +359,9 @@
       split.classList.add('no-detail');
       return;
     }
+    tracking.textContent = tr(t.autoTree ? 'home.treePill' : 'detail.treeOffLong');
+    tracking.classList.toggle('neutral', !t.autoTree);
+    tracking.classList.remove('hidden');
     panel.classList.remove('hidden');
     split.classList.remove('no-detail');
     cfgInteractive.classList.add('hidden');
@@ -385,7 +423,7 @@
         return `
           <div class="inst-item">
             <span>PID ${pid}</span>
-            <span class="badge ${isInj ? 'badge-green' : 'badge-gray'}">${escapeHtml(tr(isInj ? 'detail.badgeProxied' : 'detail.badgeUninjected'))}</span>
+            ${instanceBadge(pid, isInj)}
           </div>
         `;
       }).join('');
@@ -415,6 +453,7 @@
         <div class="active-proc-main">
           <span class="dot dot-green"></span>
           <strong>${escapeHtml(p.name)}</strong>
+          ${instanceBadge(p.pid, true)}
           <span class="active-proc-meta">${escapeHtml(tr('home.procMeta', { pid: p.pid, arch: p.arch, down: formatBytes(p.down), up: formatBytes(p.up), conns: p.conns }))}</span>
         </div>
         <div class="inline-form">
@@ -662,6 +701,7 @@
   function applyState(state) {
     if (!state) return;
     appState = state;
+    processEvents = recentProcessEvents(state);
     if (window.GhostI18n && state.settings && state.settings.language) {
       window.GhostI18n.setLang(state.settings.language);
     }
@@ -1041,7 +1081,7 @@
     listEl.innerHTML = taskAppGroups.map((g, idx) => {
       const injCnt = g.injectedPids.length;
       const storeBadge = g.isWinStore ? '<span class="task-badge-store">WinStore</span>' : '';
-      const injBadge = injCnt > 0 ? `<span class="badge badge-green">${escapeHtml(tr('modal.task.proxiedCount', { n: injCnt }))}</span>` : '';
+      const injBadge = injCnt > 0 ? `<span class="badge badge-gray">${escapeHtml(tr('modal.task.injectedCount', { n: injCnt }))}</span>` : '';
       const cntBadge = g.pids.length > 1 ? `<span class="upstream-mini-tag">${escapeHtml(tr('modal.task.instCount', { n: g.pids.length }))}</span>` : '';
       return `
         <div class="task-app-row">

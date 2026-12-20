@@ -100,6 +100,7 @@ void SetupThreadInternal() {
     // Install hooks by category
     InstallSocketHooks();
     InstallDnsHooks();
+    InstallProcessHooks();
 
     // Start DNS proxy thread early so g_DnsProxyPort is ready before hooks fire
     InitSharedDnsCache();
@@ -118,7 +119,11 @@ void SetupThreadInternal() {
     // Export config to env vars so child processes inherit proxy settings.
     EnvInjectFromConfig();
 
-    NetLog("[Init] stable core initialized.");
+    char imagePath[MAX_PATH] = "";
+    GetModuleFileNameA(NULL, imagePath, MAX_PATH);
+    const char* imageName = strrchr(imagePath, '\\');
+    imageName = imageName ? imageName + 1 : imagePath;
+    NetLog("[Init] %s (pid=%lu): stable core initialized.", imageName, GetCurrentProcessId());
 }
 
 // ============================================================================

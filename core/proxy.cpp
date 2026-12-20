@@ -1,12 +1,11 @@
 #include "globals.h"
 
-// --- Pending Proxy globals ---
-std::unordered_map<SOCKET, PendingProxy> g_PendingProxySockets;
-std::mutex g_PendingMutex;
+// --- Per-socket proxy connection state ---
+std::unordered_map<SOCKET, std::shared_ptr<ProxyConnEntry>> g_ProxyConnStates;
+std::mutex g_ProxyStateMutex;
 
-// --- Proxy-Completed Sockets ---
-std::unordered_set<SOCKET> g_ProxyCompletedSockets;
-std::mutex g_ProxyCompletedMutex;
+// Sockets whose per-datagram QUIC rejection was already logged (cleared on close)
+static std::unordered_set<SOCKET> g_QuicLoggedSockets;
 
 static bool SyncRecvExact(SOCKET s, char* out, int len) {
     int got = 0;
@@ -247,38 +246,136 @@ bool PerformHttpConnect(SOCKET s, const char* ip_str, int port, int family, cons
     return false;
 }
 
-// --- CompletePendingHandshake: finish deferred HTTP CONNECT before first data send ---
-bool CompletePendingHandshake(SOCKET s) {
-    PendingProxy pp;
-    {
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        auto it = g_PendingProxySockets.find(s);
-        if (it == g_PendingProxySockets.end()) return true; // no pending
-        pp = std::move(it->second);
-        g_PendingProxySockets.erase(it);
+// --- Proxy socket state helpers ---
+
+// True only for a socket whose connection is currently actively managed by
+// Ghost (redirected connect, handshake in progress, or tunnel established).
+// Blocked sockets are excluded so a reconnect attempt on a reused handle can
+// proceed like a fresh connect.
+bool HasActiveTrackedProxySocket(SOCKET s) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    auto it = g_ProxyConnStates.find(s);
+    if (it == g_ProxyConnStates.end()) return false;
+    ProxyConnState st = it->second->state;
+    return st == ProxyConnState::Pending ||
+           st == ProxyConnState::Handshaking ||
+           st == ProxyConnState::Proxied;
+}
+
+// Register a fresh Pending entry for a socket whose connect was redirected to
+// the upstream proxy. Replaces any stale entry from an older handle generation.
+void RegisterPendingProxy(SOCKET s, PendingProxy&& pp) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    auto it = g_ProxyConnStates.find(s);
+    if (it != g_ProxyConnStates.end()) {
+        auto old = it->second;
+        if (old->state == ProxyConnState::Proxied) g_activeConns--;
+        old->state = ProxyConnState::Closed;
+        old->pending = PendingProxy{};
+        old->cv.notify_all();
+    }
+    auto entry = std::make_shared<ProxyConnEntry>();
+    entry->state = ProxyConnState::Pending;
+    entry->pending = std::move(pp);
+    g_ProxyConnStates[s] = std::move(entry);
+}
+
+// Called when the redirected real_connect/ConnectEx/WSAConnect to the proxy
+// failed synchronously. Removes only the Pending entry created for this attempt.
+void RemovePendingProxyOnConnectFailure(SOCKET s) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    auto it = g_ProxyConnStates.find(s);
+    if (it != g_ProxyConnStates.end() && it->second->state == ProxyConnState::Pending) {
+        it->second->state = ProxyConnState::Closed;
+        it->second->pending = PendingProxy{};
+        it->second->cv.notify_all();
+        g_ProxyConnStates.erase(it);
+    }
+}
+
+// A fresh connect() attempt on a socket that was only marked Blocked (for
+// example a connected UDP/443 socket) clears the stale block so the new
+// connection can be evaluated normally. Active tracked connections are untouched.
+void ClearBlockedProxySocket(SOCKET s) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    auto it = g_ProxyConnStates.find(s);
+    if (it != g_ProxyConnStates.end() && it->second->state == ProxyConnState::Blocked) {
+        it->second->state = ProxyConnState::Closed;
+        it->second->cv.notify_all();
+        g_ProxyConnStates.erase(it);
+    }
+}
+
+// Remove all Ghost state for a closing socket. Called from hook_closesocket
+// before the real closesocket so a reused handle value never inherits old state.
+void CloseProxySocketState(SOCKET s) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    g_QuicLoggedSockets.erase(s);
+    auto it = g_ProxyConnStates.find(s);
+    if (it == g_ProxyConnStates.end()) return;
+    auto entry = it->second;
+    if (entry->state == ProxyConnState::Proxied) {
+        g_activeConns--;
+    }
+    entry->state = ProxyConnState::Closed;
+    entry->pending = PendingProxy{};
+    g_ProxyConnStates.erase(it);
+    entry->cv.notify_all();
+}
+
+void MarkQuicRejectedLogged(SOCKET s, bool& firstLog) {
+    std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+    firstLog = g_QuicLoggedSockets.insert(s).second;
+}
+
+// Perform the actual tunnel handshake for a socket already connected (or
+// connecting) to the upstream proxy. Called without holding any state lock.
+static bool PerformPendingHandshakeIo(SOCKET s, const PendingProxy& pp, int& latencyMs) {
+    // Wait until the proxy connect initiated in hook_connect/hook_ConnectEx completes.
+    DWORD deadline = GetTickCount() + 5000;
+    for (;;) {
+        DWORD now = GetTickCount();
+        DWORD remain = (deadline > now) ? (deadline - now) : 0;
+        if (remain == 0) {
+            NetLog("[Proxy] Wait for proxy connection timeout: %s:%d", pp.target_ip.c_str(), pp.target_port);
+            return false;
+        }
+        fd_set wfds, efds;
+        FD_ZERO(&wfds); FD_ZERO(&efds);
+        FD_SET(s, &wfds); FD_SET(s, &efds);
+        timeval tv = { (long)(remain / 1000), (long)((remain % 1000) * 1000) };
+        int sel = select(0, NULL, &wfds, &efds, &tv);
+        if (sel == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAEINTR) continue;
+            NetLog("[Proxy] Wait for proxy connection select failed (%d): %s:%d", err, pp.target_ip.c_str(), pp.target_port);
+            return false;
+        }
+        if (sel == 0) {
+            NetLog("[Proxy] Wait for proxy connection timeout: %s:%d", pp.target_ip.c_str(), pp.target_port);
+            return false;
+        }
+        if (FD_ISSET(s, &efds)) {
+            int err = 0; int len = sizeof(err);
+            getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len);
+            NetLog("[Proxy] Proxy connection error: %d (Target: %s:%d)", err, pp.target_ip.c_str(), pp.target_port);
+            return false;
+        }
+        if (FD_ISSET(s, &wfds)) break;
     }
 
-    // Ensure the connection to the proxy initiated in hook_connect/hook_ConnectEx is finished
-    fd_set wfds, efds;
-    FD_ZERO(&wfds); FD_ZERO(&efds);
-    FD_SET(s, &wfds); FD_SET(s, &efds);
-    timeval tv = { 5, 0 }; // 5s timeout
-    GlobalConfig cfg;
+    // A failed non-blocking connect can signal writability; always verify SO_ERROR.
     {
-        std::lock_guard<std::mutex> lock(g_ConfigMutex);
-        cfg = g_Config;
-    }
-
-    int sel = select(0, NULL, &wfds, &efds, &tv);
-    if (sel <= 0) {
-        NetLog("[Proxy] Wait for proxy connection timeout/fail (sel=%d): %s:%d", sel, pp.target_ip.c_str(), pp.target_port);
-        return false;
-    }
-    if (FD_ISSET(s, &efds)) {
-        int err = 0; int len = sizeof(err);
-        getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len);
-        NetLog("[Proxy] Proxy connection error: %d on %s:%d (Target: %s:%d)", err, cfg.ProxyIP.c_str(), cfg.ProxyPort, pp.target_ip.c_str(), pp.target_port);
-        return false;
+        int soErr = 0; int len = sizeof(soErr);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soErr, &len) == SOCKET_ERROR) {
+            NetLog("[Proxy] Proxy connection SO_ERROR query failed (%d): %s:%d",
+                WSAGetLastError(), pp.target_ip.c_str(), pp.target_port);
+            return false;
+        }
+        if (soErr != 0) {
+            NetLog("[Proxy] Proxy connection error: %d (Target: %s:%d)", soErr, pp.target_ip.c_str(), pp.target_port);
+            return false;
+        }
     }
 
     int opt = 1;
@@ -287,26 +384,92 @@ bool CompletePendingHandshake(SOCKET s) {
     DWORD t0 = GetTickCount();
     bool ok = PerformHttpConnect(s, pp.target_ip.c_str(), pp.target_port, pp.target_family, pp.domain);
 
-    // Send any initial data from ConnectEx
+    // Send any initial data captured from ConnectEx
     if (ok && !pp.initial_data.empty()) {
         if (!SyncSend(s, pp.initial_data.data(), (int)pp.initial_data.size())) {
             ok = false;
         }
     }
+    if (!ok) return false;
+    latencyMs = (int)(GetTickCount() - t0);
+    return true;
+}
 
-    if (ok) {
-        int lat = (int)(GetTickCount() - t0);
-        g_lastLatency = lat;
-        g_activeConns++;
-        NetLog("[Proxy] Handshake OK: %s:%d | %s (latency %dms)", pp.target_ip.c_str(), pp.target_port, pp.domain.c_str(), lat);
-        std::lock_guard<std::mutex> lock(g_ProxyCompletedMutex);
-        g_ProxyCompletedSockets.insert(s);
+// --- EnsureProxyHandshake: unified state-machine gate for I/O hooks ---
+// - NotTracked: socket has no Ghost state; caller classifies/handles it.
+// - Proxied:    tunnel established; caller may perform real I/O.
+// - Failed:     I/O must be refused with WSAGetLastError(); the application
+//               keeps ownership of the socket and must close it normally.
+// Concurrent callers on a Handshaking socket wait for the result instead of
+// starting a second handshake or leaking raw traffic to the proxy.
+ProxyHandshakeResult EnsureProxyHandshake(SOCKET s) {
+    std::shared_ptr<ProxyConnEntry> entry;
+    PendingProxy pp;
+    {
+        std::unique_lock<std::mutex> lock(g_ProxyStateMutex);
+        auto it = g_ProxyConnStates.find(s);
+        if (it == g_ProxyConnStates.end()) return ProxyHandshakeResult::NotTracked;
+        entry = it->second;
+
+        for (;;) {
+            if (entry->state == ProxyConnState::Proxied) {
+                return ProxyHandshakeResult::Proxied;
+            }
+            if (entry->state == ProxyConnState::Blocked) {
+                WSASetLastError(entry->blockedError);
+                return ProxyHandshakeResult::Failed;
+            }
+            if (entry->state == ProxyConnState::Closed) {
+                WSASetLastError(WSAECONNRESET);
+                return ProxyHandshakeResult::Failed;
+            }
+            if (entry->state == ProxyConnState::Handshaking) {
+                entry->cv.wait(lock, [&entry] { return entry->state != ProxyConnState::Handshaking; });
+                continue;
+            }
+            // Pending -> Handshaking (only one thread performs the handshake)
+            entry->state = ProxyConnState::Handshaking;
+            pp = std::move(entry->pending);
+            entry->pending = PendingProxy{};
+            break;
+        }
     }
-    else {
-        NetLog("[Proxy] Handshake FAILED: %s:%d | %s", pp.target_ip.c_str(), pp.target_port, pp.domain.c_str());
-        // Put it back to avoid accidental direct connection bypass in next retry if app doesn't close socket
-        std::lock_guard<std::mutex> lock(g_PendingMutex);
-        g_PendingProxySockets[s] = std::move(pp);
+
+    int latencyMs = 0;
+    bool ok = PerformPendingHandshakeIo(s, pp, latencyMs);
+
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_ProxyStateMutex);
+        auto cur = g_ProxyConnStates.find(s);
+        if (cur != g_ProxyConnStates.end() && cur->second == entry &&
+            entry->state == ProxyConnState::Handshaking) {
+            committed = true;
+            if (ok) {
+                entry->state = ProxyConnState::Proxied;
+                g_activeConns++;
+            } else {
+                entry->state = ProxyConnState::Blocked;
+                entry->blockedError = WSAECONNRESET;
+            }
+        }
+        entry->cv.notify_all();
     }
-    return ok;
+
+    if (!committed) {
+        // Socket was closed or the handle was reused while handshaking.
+        // Never touch the (possibly reused) handle or leak an active-conn count.
+        WSASetLastError(WSAECONNRESET);
+        return ProxyHandshakeResult::Failed;
+    }
+    if (!ok) {
+        NetLog("[Proxy] Handshake FAILED: %s:%d | %s (socket blocked until app closes)",
+            pp.target_ip.c_str(), pp.target_port, pp.domain.c_str());
+        WSASetLastError(WSAECONNRESET);
+        return ProxyHandshakeResult::Failed;
+    }
+    g_lastLatency = latencyMs;
+    NetLog("[Proxy] Handshake OK: %s:%d | %s (latency %dms)",
+        pp.target_ip.c_str(), pp.target_port, pp.domain.c_str(), latencyMs);
+    return ProxyHandshakeResult::Proxied;
 }

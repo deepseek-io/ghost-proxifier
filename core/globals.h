@@ -12,6 +12,8 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <atomic>
 #include <algorithm>
@@ -112,6 +114,7 @@ struct GlobalConfig {
     std::string DnsMode = "system";
     int DnsProxyPort = 0;
     bool SyncHandshake = false;
+    bool AutoTree = false; // smart mode: suspend + inject child processes before they run
 };
 extern GlobalConfig g_Config;
 extern std::mutex g_ConfigMutex;
@@ -131,7 +134,7 @@ extern std::atomic<int> g_activeConns;
 extern SOCKET g_StatsSocket;
 extern std::mutex g_StatsMutex;
 
-// --- Pending Proxy (Lazy Handshake) ---
+// --- Proxy connection state (lazy handshake) ---
 struct PendingProxy {
     std::string target_ip;
     int target_port;
@@ -139,12 +142,34 @@ struct PendingProxy {
     std::string domain;
     std::vector<char> initial_data; // ConnectEx send buffer
 };
-extern std::unordered_map<SOCKET, PendingProxy> g_PendingProxySockets;
-extern std::mutex g_PendingMutex;
 
-// --- Proxy-Completed Sockets (passed HTTP CONNECT handshake) ---
-extern std::unordered_set<SOCKET> g_ProxyCompletedSockets;
-extern std::mutex g_ProxyCompletedMutex;
+// --- Per-socket proxy connection state ---
+// Every socket whose connect was redirected to the upstream proxy is tracked
+// from the moment of redirection until closesocket. I/O hooks consult this
+// state machine instead of closing application-owned handles.
+enum class ProxyConnState {
+    Pending,      // connect redirected to proxy; handshake deferred until first I/O
+    Handshaking,  // handshake in progress on one thread; other threads wait
+    Proxied,      // tunnel established; I/O passes through
+    Blocked,      // connection must be refused; handle stays open until app closes it
+    Closed        // closesocket observed; in-flight handshakes must abort
+};
+
+struct ProxyConnEntry {
+    ProxyConnState state = ProxyConnState::Pending;
+    PendingProxy pending;
+    int blockedError = WSAECONNRESET;
+    std::condition_variable cv;
+};
+
+extern std::unordered_map<SOCKET, std::shared_ptr<ProxyConnEntry>> g_ProxyConnStates;
+extern std::mutex g_ProxyStateMutex;
+
+enum class ProxyHandshakeResult {
+    NotTracked, // socket has no Ghost connection state
+    Proxied,    // tunnel ready; caller may pass I/O through
+    Failed      // I/O must be rejected; WSAGetLastError() is already set
+};
 
 // --- DNS over TCP Worker ---
 struct DnsReq {
@@ -225,8 +250,14 @@ void LoadConfigFromEnv();
 void EnvInjectFromConfig();
 
 // proxy.cpp
-bool CompletePendingHandshake(SOCKET s);
 bool PerformHttpConnect(SOCKET s, const char* ip_str, int port, int family, const std::string& domain);
+bool HasActiveTrackedProxySocket(SOCKET s);
+void RegisterPendingProxy(SOCKET s, PendingProxy&& pp);
+void RemovePendingProxyOnConnectFailure(SOCKET s);
+void ClearBlockedProxySocket(SOCKET s);
+void CloseProxySocketState(SOCKET s);
+void MarkQuicRejectedLogged(SOCKET s, bool& firstLog);
+ProxyHandshakeResult EnsureProxyHandshake(SOCKET s);
 
 // dns.cpp
 DWORD WINAPI DnsProxyThread(LPVOID p);
@@ -254,6 +285,9 @@ bool InjectDllW(HANDLE hProcess);
 
 // hooks_socket.cpp
 void InstallSocketHooks();
+
+// hooks_process.cpp
+void InstallProcessHooks();
 
 // hooks_dns.cpp
 void InstallDnsHooks();

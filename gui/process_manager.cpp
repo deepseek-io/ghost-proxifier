@@ -77,6 +77,32 @@ bool IsPidInjected(DWORD pid) {
     return IsDllLoadedW(pid, L"ghost_core");
 }
 
+std::wstring GetProcessImageName(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return L"";
+    wchar_t path[MAX_PATH] = {};
+    DWORD sz = MAX_PATH;
+    bool ok = QueryFullProcessImageNameW(h, 0, path, &sz) != FALSE;
+    CloseHandle(h);
+    if (!ok || sz == 0) return L"";
+    return GetFileNameFromPath(std::wstring(path, sz));
+}
+
+bool GetProcessCreationTimeTicks(DWORD pid, ULONGLONG& outCreationTick) {
+    outCreationTick = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    FILETIME created = {}, exited = {}, kernel = {}, user = {};
+    bool ok = GetProcessTimes(h, &created, &exited, &kernel, &user) != FALSE;
+    CloseHandle(h);
+    if (!ok) return false;
+    ULARGE_INTEGER u;
+    u.LowPart = created.dwLowDateTime;
+    u.HighPart = created.dwHighDateTime;
+    outCreationTick = u.QuadPart;
+    return true;
+}
+
 std::vector<RunningProcessItem> EnumerateProcessesDetailed() {
     std::vector<RunningProcessItem> result;
 
@@ -186,6 +212,7 @@ bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg
     f << "dns_mode=" << cfg.dnsMode << "\n";
     f << "node=" << cfg.nodeName << "\n";
     f << "sync=" << (cfg.syncHandshake ? "1" : "0") << "\n";
+    f << "auto_tree=" << (cfg.autoTree ? "1" : "0") << "\n";
     f << "log_port=" << cfg.logPort << "\n";
     f << "stats_port=" << cfg.statsPort << "\n";
     return true;
@@ -202,6 +229,7 @@ static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
     SetEnvironmentVariableA("GHOST_DNS_MODE", cfg.dnsMode.c_str());
     SetEnvironmentVariableA("GHOST_NODE", cfg.nodeName.c_str());
     SetEnvironmentVariableA("GHOST_SYNC", cfg.syncHandshake ? "1" : "0");
+    SetEnvironmentVariableA("GHOST_AUTO_TREE", cfg.autoTree ? "1" : "0");
     SetEnvironmentVariableA("GHOST_LOG_PORT", std::to_string(cfg.logPort).c_str());
     SetEnvironmentVariableA("GHOST_STATS_PORT", std::to_string(cfg.statsPort).c_str());
     if (!cfg.guid.empty()) {
@@ -260,6 +288,7 @@ static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& 
     envMap[L"GHOST_DNS_MODE"] = Utf8ToWide(cfg.dnsMode);
     envMap[L"GHOST_NODE"] = Utf8ToWide(cfg.nodeName);
     envMap[L"GHOST_SYNC"] = cfg.syncHandshake ? L"1" : L"0";
+    envMap[L"GHOST_AUTO_TREE"] = cfg.autoTree ? L"1" : L"0";
     envMap[L"GHOST_LOG_PORT"] = std::to_wstring(cfg.logPort);
     envMap[L"GHOST_STATS_PORT"] = std::to_wstring(cfg.statsPort);
     if (!cfg.guid.empty()) {

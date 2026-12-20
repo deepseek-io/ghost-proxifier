@@ -260,6 +260,12 @@ html, body {
   color: var(--text);
 }
 
+.mini-green-pill.neutral {
+  background: #ededf4;
+  border-color: transparent;
+  color: var(--muted);
+}
+
 .mini-green-pill {
   background: #e6f7ed;
   border: 1px solid #b8e6c9;
@@ -671,6 +677,7 @@ html, body {
 
 .active-proc-main {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -882,8 +889,23 @@ html, body {
   padding: 6px 10px;
   font-size: 12px;
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   justify-content: space-between;
   align-items: center;
+}
+
+.inst-item > span:first-child,
+.active-proc-main > strong {
+  overflow-wrap: anywhere;
+}
+
+.inst-item > .badge:last-child {
+  margin-left: auto;
+}
+
+.inst-item > .badge:not(:last-child) {
+  order: 1;
 }
 
 .detail-actions {

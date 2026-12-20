@@ -74,6 +74,9 @@ void LoadConfigFromEnv() {
         if (GetEnvironmentVariableA("GHOST_SYNC", buf, sizeof(buf))) {
             g_Config.SyncHandshake = (atoi(buf) != 0);
         }
+        if (GetEnvironmentVariableA("GHOST_AUTO_TREE", buf, sizeof(buf))) {
+            g_Config.AutoTree = (atoi(buf) != 0);
+        }
         if (GetEnvironmentVariableA("GHOST_LOG_PORT", buf, sizeof(buf))) {
             g_LogPort = atoi(buf);
         }
@@ -107,6 +110,7 @@ void LoadConfigFromEnv() {
                 else if (key == "dns_mode") g_Config.DnsMode = val;
                 else if (key == "node")  g_Config.NodeName = val;
                 else if (key == "sync")  g_Config.SyncHandshake = (val == "1");
+                else if (key == "auto_tree") g_Config.AutoTree = (val == "1");
                 else if (key == "log_port") g_LogPort = atoi(val.c_str());
             }
         }
@@ -129,6 +133,7 @@ void EnvInjectFromConfig() {
     SetEnvironmentVariableA("GHOST_DNS_MODE", g_Config.DnsMode.c_str());
     SetEnvironmentVariableA("GHOST_NODE", g_Config.NodeName.c_str());
     SetEnvironmentVariableA("GHOST_SYNC", g_Config.SyncHandshake ? "1" : "0");
+    SetEnvironmentVariableA("GHOST_AUTO_TREE", g_Config.AutoTree ? "1" : "0");
     snprintf(buf, sizeof(buf), "%d", g_LogPort);
     SetEnvironmentVariableA("GHOST_LOG_PORT", buf);
     SetEnvironmentVariableA("GHOST_STATS_PORT", "45002");

@@ -78,6 +78,7 @@ struct ProcessLiveStats {
 
 struct LogEntry {
     uint64_t seq = 0;
+    uint64_t receivedMs = 0;
     std::string time;
     std::string tag;
     std::string text;
@@ -126,7 +127,7 @@ private:
     json BuildProcessListJson(bool injectedOnly);
     json BuildTargetsJson();
 
-    void BuildLaunchConfig(const std::string& preferredNodeId, const std::string& dnsMode, bool syncHandshake, const std::string& guid, ProxyLaunchConfig& outCfg) const;
+    void BuildLaunchConfig(const std::string& preferredNodeId, const std::string& dnsMode, bool syncHandshake, bool autoTree, const std::string& guid, ProxyLaunchConfig& outCfg) const;
     UpstreamNode FindUpstreamSnapshot(const std::string& preferredNodeId) const;
     int TestSingleUpstream(const UpstreamNode& node, const std::string& checkUrl);
     void RunAutoChecksIfDue();
@@ -152,11 +153,13 @@ private:
     DWORD m_lastSampleTick = 0;
     ULONGLONG m_lastAutoCheckTick = 0;
 
-    // Auto-tree tracking: map root target PID -> TargetApp config
+    // Auto-tree tracking: root target PID -> discovered children.
+    // knownPids maps PID -> process creation time (FILETIME ticks) so a reused
+    // PID is detected as a new process rather than an already-injected one.
     struct WatchedRoot {
         DWORD rootPid = 0;
         std::string targetId;
-        std::set<DWORD> knownPids;
+        std::map<DWORD, ULONGLONG> knownPids;
     };
     std::vector<WatchedRoot> m_watchedRoots;
 
