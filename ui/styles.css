@@ -509,6 +509,35 @@ html, body {
   left: 10px;
 }
 
+.app-autolaunch-badge {
+  position: absolute;
+  top: 7px;
+  left: 22px;
+  width: 14px;
+  height: 14px;
+  color: #16a34a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.app-autolaunch-badge svg {
+  width: 12px;
+  height: 12px;
+}
+
+.autolaunch-notice-body {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text);
+  white-space: pre-line;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
 .app-menu-btn {
   position: absolute;
   top: 6px;

@@ -40,6 +40,7 @@ struct TargetApp {
     std::string dnsMode = "dot"; // "dot" | "system"
     bool syncHandshake = false;
     bool autoTree = true;
+    bool autoLaunch = false;
     std::string udpMode = "block_quic"; // "block_quic" | "socks5_udp" | "direct"
     std::vector<std::string> routeProcesses;
     std::vector<std::string> directProcesses;
@@ -111,6 +112,7 @@ public:
 
     void Start();
     void Stop();
+    void SetAutostartMode(bool enabled);
 
     void SetNotifyCallback(std::function<void(const std::string& eventName, const json& data)> cb);
     json HandleRpc(const std::string& method, const json& params);
@@ -125,6 +127,7 @@ private:
 
     void TelemetryLoop();
     void WatcherLoop();
+    void AutostartSchedulerLoop();
     void HandleUdpPacket(const char* buf, int len);
     void ParseStatsPacket(const std::string& msg);
     void AppendLogLine(const std::string& line);
@@ -196,8 +199,12 @@ private:
     int m_logPort = 0;
 
     std::atomic<bool> m_running{ false };
+    bool m_autostartMode = false;
     std::thread m_telemetryThread;
     std::thread m_watcherThread;
+    std::thread m_autostartThread;
+    std::mutex m_autostartMutex;
+    std::condition_variable m_autostartCv;
 
     // G-06: background (detached) workers that touch `this`. The destructor
     // waits for them so they never run against a destroyed Backend.

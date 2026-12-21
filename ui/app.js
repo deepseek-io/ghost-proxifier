@@ -189,9 +189,13 @@
         const isRunning = injCount > 0;
         const isSelected = t.id === selectedTargetId;
         const countBadge = injCount > 0 ? `<span class="app-count-badge">${injCount}</span>` : '';
+        const autoLaunchBadge = t.autoLaunch
+          ? `<span class="app-autolaunch-badge" title="${escapeHtml(tr('card.autoLaunchBadge'))}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg></span>`
+          : '';
         return `
           <div class="app-card ${isRunning ? 'running' : ''} ${isSelected ? 'selected' : ''}" draggable="true" data-target-id="${escapeHtml(t.id)}">
             <span class="dot ${isRunning ? 'dot-green' : 'dot-gray'} app-card-dot"></span>
+            ${autoLaunchBadge}
             <button class="app-menu-btn" data-menu-target="${escapeHtml(t.id)}" title="快捷操作">⋮</button>
             <div class="app-icon-wrap">
               ${renderIconHtml(t.icon, t.name)}
@@ -404,6 +408,7 @@
     const dnsSel = document.getElementById('detailDnsSelect');
     const syncSel = document.getElementById('detailSyncSelect');
     const udpSel = document.getElementById('detailUdpSelect');
+    const autoLaunchSel = document.getElementById('detailAutoLaunchSelect');
 
     if (document.activeElement !== treeSel) treeSel.value = t.autoTree ? '1' : '0';
     if (document.activeElement !== dnsSel) dnsSel.value = t.dnsMode === 'system' ? 'system' : 'dot';
@@ -415,6 +420,10 @@
       const um = (t.udpMode === 'socks5_udp' || t.udpMode === 'direct') ? t.udpMode : 'block_quic';
       udpSel.value = um;
       udpSel.classList.toggle('neutral', um === 'block_quic');
+    }
+    if (autoLaunchSel && document.activeElement !== autoLaunchSel) {
+      autoLaunchSel.value = t.autoLaunch ? '1' : '0';
+      autoLaunchSel.classList.toggle('neutral', !t.autoLaunch);
     }
 
     const routesWrap = document.getElementById('detailRouteGroups');
@@ -738,6 +747,8 @@
     const s = appState.settings || {};
     document.getElementById('setLanguage').value = (s.language === 'en') ? 'en' : 'zh-CN';
     document.getElementById('setStrictDns').checked = !!s.strictDns;
+    const autoStartEl = document.getElementById('setAutoStart');
+    if (autoStartEl) autoStartEl.checked = !!s.autoStart;
     document.getElementById('setMinimizeTray').checked = !!s.minimizeToTray;
     const urlInput = document.getElementById('setCheckUrl');
     if (document.activeElement !== urlInput) urlInput.value = s.checkUrl || 'http://www.google.com/generate_204';
@@ -849,6 +860,12 @@
   }
 
   function populateSubmenus(target) {
+    const autoBtn = document.getElementById('ctxBtnAutoLaunch');
+    const autoTxt = document.getElementById('ctxAutoLaunchText');
+    if (autoBtn && autoTxt) {
+      autoBtn.classList.toggle('active-item', !!target.autoLaunch);
+      autoTxt.textContent = tr(target.autoLaunch ? 'ctx.autoLaunchUnset' : 'ctx.autoLaunchSet');
+    }
     const upList = document.getElementById('ctxSubUpstreamList');
     const upstreams = appState?.upstreams || [];
     const curNodeId = target.nodeId || '';
@@ -998,6 +1015,18 @@
       const res = await rpc('targets/launch', { id });
       if (res.state) applyState(res.state);
       showToast(res.ok ? tr('toast.launchedPid', { pid: res.pid }) : (res.error || tr('toast.launchFail')), !res.ok);
+    } else if (action === 'autoLaunch') {
+      const t = (appState?.targets || []).find(x => x.id === id);
+      if (!t) return;
+      const nextVal = !t.autoLaunch;
+      const res = await rpc('targets/update', { id, autoLaunch: nextVal });
+      if (res.state) applyState(res.state);
+      if (res.ok) {
+        showToast(tr(nextVal ? 'toast.autoLaunchOn' : 'toast.autoLaunchOff'));
+        if (nextVal) showAutoLaunchNotice(t.name);
+      } else {
+        showToast(res.error || tr('toast.opFail'), true);
+      }
     } else if (action === 'inject') {
       const res = await rpc('targets/injectRunning', { id });
       if (res.state) applyState(res.state);
@@ -1091,6 +1120,8 @@
     document.getElementById('targetSyncSelect').value = (existingTarget && existingTarget.syncHandshake) ? '1' : '0';
     document.getElementById('targetUdpSelect').value = existingTarget ? (existingTarget.udpMode || 'block_quic') : 'block_quic';
     document.getElementById('targetTreeCheck').checked = existingTarget ? !!existingTarget.autoTree : true;
+    const autoCheck = document.getElementById('targetAutoLaunchCheck');
+    if (autoCheck) autoCheck.checked = existingTarget ? !!existingTarget.autoLaunch : false;
 
     document.getElementById('targetRunningWarn').classList.add('hidden');
     document.getElementById('btnTargetSaveLaunch').disabled = false;
@@ -1103,6 +1134,9 @@
   }
 
   async function saveTarget(launchNow) {
+    const autoCheck = document.getElementById('targetAutoLaunchCheck');
+    const prevTarget = editingTargetId ? (appState?.targets || []).find(x => x.id === editingTargetId) : null;
+    const wantAutoLaunch = autoCheck ? autoCheck.checked : false;
     const payload = {
       name: document.getElementById('targetNameInput').value.trim(),
       args: document.getElementById('targetArgsInput').value.trim(),
@@ -1110,7 +1144,8 @@
       dnsMode: document.getElementById('targetDnsSelect').value,
       syncHandshake: document.getElementById('targetSyncSelect').value === '1',
       udpMode: document.getElementById('targetUdpSelect').value,
-      autoTree: document.getElementById('targetTreeCheck').checked
+      autoTree: document.getElementById('targetTreeCheck').checked,
+      autoLaunch: wantAutoLaunch
     };
 
     let res;
@@ -1131,6 +1166,9 @@
     }
     closeTargetModal();
     showToast(tr(launchNow ? 'toast.savedLaunch' : 'toast.savedApp'));
+    if (wantAutoLaunch && (!prevTarget || !prevTarget.autoLaunch)) {
+      showAutoLaunchNotice(payload.name || pendingNewTargetPath);
+    }
   }
 
   // ---- Task Manager Modal ----
@@ -1713,6 +1751,44 @@
     e.target.classList.toggle('neutral', udpMode === 'block_quic');
     updateSelectedTargetInline({ udpMode });
   });
+  const detailAutoLaunchEl = document.getElementById('detailAutoLaunchSelect');
+  if (detailAutoLaunchEl) {
+    detailAutoLaunchEl.addEventListener('change', async e => {
+      const autoLaunch = e.target.value === '1';
+      e.target.classList.toggle('neutral', !autoLaunch);
+      const t = (appState?.targets || []).find(x => x.id === selectedTargetId);
+      await updateSelectedTargetInline({ autoLaunch });
+      if (autoLaunch && t) showAutoLaunchNotice(t.name);
+    });
+  }
+
+  function showAutoLaunchNotice(appName) {
+    const backdrop = document.getElementById('autoLaunchNoticeBackdrop');
+    if (!backdrop) return;
+    document.getElementById('autoLaunchNoticeDesc').textContent = tr('modal.autoLaunch.desc', { name: appName || '' });
+    const hostBtn = document.getElementById('btnAutoLaunchNoticeHost');
+    if (hostBtn) {
+      const hostOn = !!(appState && appState.settings && appState.settings.autoStart);
+      hostBtn.classList.toggle('hidden', hostOn);
+    }
+    backdrop.classList.remove('hidden');
+  }
+
+  const btnAutoNoticeHost = document.getElementById('btnAutoLaunchNoticeHost');
+  if (btnAutoNoticeHost) {
+    btnAutoNoticeHost.addEventListener('click', async () => {
+      const res = await rpc('system/setAutostart', { enabled: true });
+      if (res.state) applyState(res.state);
+      showToast(res.ok ? tr('toast.autoStartOn') : (res.error || tr('toast.opFail')), !res.ok);
+      if (res.ok) btnAutoNoticeHost.classList.add('hidden');
+    });
+  }
+  const btnAutoNoticeOk = document.getElementById('btnAutoLaunchNoticeOk');
+  if (btnAutoNoticeOk) {
+    btnAutoNoticeOk.addEventListener('click', () => {
+      document.getElementById('autoLaunchNoticeBackdrop').classList.add('hidden');
+    });
+  }
 
   async function addRouteRule(field, rawVal) {
     if (!selectedTargetId) return;
@@ -2023,6 +2099,25 @@
     const res = await rpc('settings/update', { strictDns: e.target.checked });
     if (res.state) applyState(res.state);
   });
+  const setAutoStartEl = document.getElementById('setAutoStart');
+  if (setAutoStartEl) {
+    setAutoStartEl.addEventListener('change', async e => {
+      const want = e.target.checked;
+      e.target.disabled = true;
+      try {
+        const res = await rpc('system/setAutostart', { enabled: want });
+        if (res.state) applyState(res.state);
+        if (res.ok) {
+          showToast(tr(want ? 'toast.autoStartOn' : 'toast.autoStartOff'));
+        } else {
+          e.target.checked = !want;
+          showToast(res.error || tr('toast.opFail'), true);
+        }
+      } finally {
+        e.target.disabled = false;
+      }
+    });
+  }
   document.getElementById('setMinimizeTray').addEventListener('change', async e => {
     const res = await rpc('settings/update', { minimizeToTray: e.target.checked });
     if (res.state) applyState(res.state);
@@ -2324,6 +2419,12 @@
             showToast(tr('ug.reattached', { name: msg.data.targetName || '', pid: msg.data.pid || '' }));
           } else if (msg.data.kind === 'escaped') {
             showToast(tr('ug.escaped', { name: msg.data.targetName || '' }), true);
+          }
+        } else if (msg.event === 'autoLaunch' && msg.data) {
+          if (msg.data.kind === 'launched') {
+            showToast(tr('toast.autoLaunchDone', { n: msg.data.count || 0 }));
+          } else if (msg.data.kind === 'timeout') {
+            showToast(tr('toast.autoLaunchTimeout', { n: msg.data.skipped || 0 }), true);
           }
         }
       }

@@ -227,6 +227,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+    bool startAutostart = false;
+    bool startMinimized = false;
+    {
+        int argc = 0;
+        wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--autostart") == 0) startAutostart = true;
+                else if (_wcsicmp(argv[i], L"--minimized") == 0) startMinimized = true;
+            }
+            LocalFree(argv);
+        }
+    }
+
     EnableDpiAwareness();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -303,11 +317,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)&ctx);
     AddTrayIcon(hwnd, &ctx);
 
+    ctx.backend->SetAutostartMode(startAutostart);
     ctx.backend->Start();
     ctx.webview->Initialize();
 
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
+    if (startMinimized && ctx.backend->MinimizeToTray()) {
+        // Stay hidden in the system tray during --minimized autostart.
+    } else if (startMinimized) {
+        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        UpdateWindow(hwnd);
+    } else {
+        ShowWindow(hwnd, nCmdShow);
+        UpdateWindow(hwnd);
+    }
 
     MSG msg = {};
     while (GetMessageW(&msg, NULL, 0, 0)) {

@@ -186,6 +186,13 @@
                     <option value="direct" data-i18n="detail.udpDirect">直连 UDP</option>
                   </select>
                 </div>
+                <div class="detail-cfg-card">
+                  <span class="detail-cfg-label" data-i18n="detail.autoLaunch">开机拉起</span>
+                  <select id="detailAutoLaunchSelect" class="detail-pill-select neutral">
+                    <option value="0" data-i18n="detail.autoLaunchOff">已关闭</option>
+                    <option value="1" data-i18n="detail.autoLaunchOn">开机自动拉起</option>
+                  </select>
+                </div>
               </div>
 
               <div class="detail-sec-title" style="margin-top:12px;" data-i18n="detail.routesTitle">◈ 路由名单</div>
@@ -495,6 +502,16 @@
           <div class="setting-group-title" data-i18n="set.grpTray">窗口与托盘</div>
           <div class="setting-card">
             <div class="setting-info">
+              <div class="setting-title" data-i18n="set.autoStartTitle">开机自动启动并隐藏到托盘</div>
+              <div class="setting-desc" data-i18n="set.autoStartDesc">登录 Windows 时自动后台启动 Ghost Proxifier（--autostart --minimized），并在上游代理就绪后自动拉起已标记应用</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setAutoStart" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-card">
+            <div class="setting-info">
               <div class="setting-title" data-i18n="set.trayTitle">关闭窗口时最小化到系统托盘</div>
               <div class="setting-desc" data-i18n="set.trayDesc">开启后点击关闭按钮将隐藏到右下角托盘，保持子进程追踪不断线</div>
             </div>
@@ -566,6 +583,10 @@
     <button data-ctx="launch">
       <svg viewBox="0 0 24 24" fill="currentColor" style="color:#16a34a;"><path d="M8 5v14l11-7z"/></svg>
       <span data-i18n="ctx.launch">立即启动</span>
+    </button>
+    <button data-ctx="autoLaunch" id="ctxBtnAutoLaunch">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:#0f54c7;"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg>
+      <span id="ctxAutoLaunchText" data-i18n="ctx.autoLaunchSet">设为开机自启</span>
     </button>
     <button data-ctx="inject">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:#0f54c7;"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
@@ -721,6 +742,10 @@
       <label class="checkbox-row">
         <input type="checkbox" id="targetTreeCheck" checked />
         <span data-i18n="modal.target.tree">自动追踪并注入后续派生的子进程（适合浏览器、IDE 等多进程应用）</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="targetAutoLaunchCheck" />
+        <span data-i18n="modal.target.autoLaunch">开机代理就绪后自动拉起（需开启主程序开机自启）</span>
       </label>
 
       <div class="target-running-warn hidden" id="targetRunningWarn">
@@ -951,6 +976,21 @@
           <button class="btn primary" id="btnObNext" data-i18n="ob.next">下一步</button>
           <button class="btn primary hidden" id="btnObFinish" data-i18n="ob.finish">完成并应用</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: 开机自启防冲突提示 -->
+  <div class="modal-backdrop hidden" id="autoLaunchNoticeBackdrop">
+    <div class="modal" style="max-width: 480px;">
+      <div class="modal-head-row">
+        <h2 id="autoLaunchNoticeTitle" data-i18n="modal.autoLaunch.title">开机自启防冲突提示</h2>
+        <button class="modal-close-x" data-close-modal="autoLaunchNoticeBackdrop" data-i18n-title="common.close" title="关闭">✕</button>
+      </div>
+      <div class="autolaunch-notice-body" id="autoLaunchNoticeDesc"></div>
+      <div class="modal-actions" style="margin-top: 16px;">
+        <button class="btn secondary hidden" id="btnAutoLaunchNoticeHost" data-i18n="modal.autoLaunch.enableHost">同时开启 Ghost 开机自启</button>
+        <button class="btn primary" id="btnAutoLaunchNoticeOk" data-i18n="modal.autoLaunch.ok">知道了</button>
       </div>
     </div>
   </div>

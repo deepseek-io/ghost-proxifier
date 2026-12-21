@@ -450,7 +450,7 @@ void WebViewHost::HandleWebMessage(const std::wstring& jsonText, const std::vect
     static const char* const kConcurrentMethods[] = {
         "state/get", "processes/list", "targets/scanApps", "targets/checkRunning",
         "diagnostics/run", "upstream/test", "upstream/testAll", "upstream/scanLocal",
-        "service/status", "app/checkUpdate",
+        "service/status", "app/checkUpdate", "system/getAutostart",
     };
     bool serialize = true;
     for (const char* m : kConcurrentMethods) {

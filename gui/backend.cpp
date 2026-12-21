@@ -94,6 +94,59 @@ void Backend::SetNotifyCallback(std::function<void(const std::string&, const jso
     m_notifyCb = std::move(cb);
 }
 
+static bool QueryWindowsAutoStart(std::wstring& outValue) {
+    outValue.clear();
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t buf[2048] = {};
+    DWORD type = 0;
+    DWORD cb = sizeof(buf) - sizeof(wchar_t);
+    LSTATUS st = RegQueryValueExW(hKey, L"GhostProxifier", NULL, &type, (LPBYTE)buf, &cb);
+    RegCloseHandle(hKey);
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
+    outValue = buf;
+    return !outValue.empty();
+}
+
+static bool SetWindowsAutoStart(bool enable, std::string& outErr) {
+    HKEY hKey = NULL;
+    LSTATUS st = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &hKey, NULL);
+    if (st != ERROR_SUCCESS || !hKey) {
+        outErr = "打开 Windows 启动注册表项失败 (error " + std::to_string(st) + ")";
+        return false;
+    }
+    if (enable) {
+        wchar_t exeBuf[MAX_PATH] = {};
+        DWORD len = GetModuleFileNameW(NULL, exeBuf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            RegCloseHandle(hKey);
+            outErr = "获取当前可执行文件路径失败";
+            return false;
+        }
+        std::wstring cmd = L"\"" + std::wstring(exeBuf, len) + L"\" --autostart --minimized";
+        DWORD cb = (DWORD)((cmd.size() + 1) * sizeof(wchar_t));
+        st = RegSetValueExW(hKey, L"GhostProxifier", 0, REG_SZ, (const BYTE*)cmd.c_str(), cb);
+        RegCloseHandle(hKey);
+        if (st != ERROR_SUCCESS) {
+            outErr = "写入开机启动注册表失败 (error " + std::to_string(st) + ")";
+            return false;
+        }
+        return true;
+    }
+    st = RegDeleteValueW(hKey, L"GhostProxifier");
+    RegCloseHandle(hKey);
+    if (st != ERROR_SUCCESS && st != ERROR_FILE_NOT_FOUND) {
+        outErr = "删除开机启动注册表项失败 (error " + std::to_string(st) + ")";
+        return false;
+    }
+    return true;
+}
+
 bool Backend::MinimizeToTray() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_settings.minimizeToTray;
@@ -356,6 +409,7 @@ void Backend::LoadConfig() {
             app.dnsMode = JStr(t, "dnsMode", "dot");
             app.syncHandshake = JBool(t, "syncHandshake", false);
             app.autoTree = JBool(t, "autoTree", true);
+            app.autoLaunch = JBool(t, "autoLaunch", false);
             {
                 std::string um = ToLowerAscii(JStr(t, "udpMode", "block_quic"));
                 app.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
@@ -460,6 +514,7 @@ void Backend::SaveConfig() {
                 {"dnsMode", t.dnsMode},
                 {"syncHandshake", t.syncHandshake},
                 {"autoTree", t.autoTree},
+                {"autoLaunch", t.autoLaunch},
                 {"udpMode", t.udpMode},
                 {"routeProcesses", t.routeProcesses},
                 {"directProcesses", t.directProcesses},
@@ -519,6 +574,10 @@ void Backend::SaveConfig() {
     }
 }
 
+void Backend::SetAutostartMode(bool enabled) {
+    m_autostartMode = enabled;
+}
+
 void Backend::Start() {
     if (m_running.exchange(true)) return;
 
@@ -562,10 +621,14 @@ void Backend::Start() {
     m_lastSampleTick = GetTickCount();
     m_telemetryThread = std::thread(&Backend::TelemetryLoop, this);
     m_watcherThread = std::thread(&Backend::WatcherLoop, this);
+    if (m_autostartMode) {
+        m_autostartThread = std::thread(&Backend::AutostartSchedulerLoop, this);
+    }
 }
 
 void Backend::Stop() {
     if (!m_running.exchange(false)) return;
+    m_autostartCv.notify_all();
     SOCKET statsSock = (SOCKET)m_statsSock;
     SOCKET logSock = (SOCKET)m_logSock;
     if (statsSock != INVALID_SOCKET) {
@@ -578,6 +641,7 @@ void Backend::Stop() {
     }
     if (m_telemetryThread.joinable()) m_telemetryThread.join();
     if (m_watcherThread.joinable()) m_watcherThread.join();
+    if (m_autostartThread.joinable()) m_autostartThread.join();
 }
 
 // UDP payloads are untrusted bytes. Keep valid UTF-8 as-is; otherwise decode
@@ -1084,6 +1148,192 @@ void Backend::WatcherLoop() {
     }
 }
 
+void Backend::AutostartSchedulerLoop() {
+    {
+        std::unique_lock<std::mutex> lk(m_autostartMutex);
+        m_autostartCv.wait_for(lk, std::chrono::milliseconds(1000), [this] { return !m_running.load(); });
+    }
+    if (!m_running.load()) return;
+
+    const ULONGLONG startMs = GetTickCount64();
+    const ULONGLONG deadlineMs = startMs + 60000ULL;
+    std::set<std::string> handledIds;
+    bool loggedStart = false;
+    bool loggedSvcWait = false;
+    int launchedCount = 0;
+
+    while (m_running.load()) {
+        std::vector<TargetApp> pending;
+        std::string checkUrl;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            checkUrl = m_settings.checkUrl;
+            for (const auto& t : m_targets) {
+                if (t.autoLaunch && handledIds.count(t.id) == 0) {
+                    pending.push_back(t);
+                }
+            }
+        }
+        if (pending.empty()) break;
+
+        if (!loggedStart) {
+            loggedStart = true;
+            AppendLogLine("[AutoLaunch] Scheduler started for " + std::to_string(pending.size()) + " target(s)");
+        }
+
+        // Briefly wait for the Windows service broker if installed and still starting at boot.
+        ServiceStatusInfo svc = QueryWatchdogServiceStatus();
+        if (svc.installed && !svc.running && (GetTickCount64() - startMs) < 10000ULL) {
+            if (!loggedSvcWait) {
+                loggedSvcWait = true;
+                AppendLogLine("[AutoLaunch] Waiting for GhostProxifier service before launching targets...");
+            }
+            std::unique_lock<std::mutex> lk(m_autostartMutex);
+            m_autostartCv.wait_for(lk, std::chrono::milliseconds(1500), [this] { return !m_running.load(); });
+            continue;
+        }
+
+        std::map<std::string, UpstreamNode> nodesToProbe;
+        for (const auto& t : pending) {
+            UpstreamNode node = FindUpstreamSnapshot(t.nodeId);
+            if (!node.id.empty() && nodesToProbe.find(node.id) == nodesToProbe.end()) {
+                nodesToProbe[node.id] = std::move(node);
+            }
+        }
+
+        std::map<std::string, bool> nodeReady;
+        for (const auto& kv : nodesToProbe) {
+            if (!m_running.load()) break;
+            int lat = TestSingleUpstream(kv.second, checkUrl);
+            nodeReady[kv.first] = (lat >= 0);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto& u : m_upstreams) {
+                if (u.id == kv.first) {
+                    u.latencyMs = lat;
+                    u.lastCheck = CurrentTimeHMS();
+                    break;
+                }
+            }
+        }
+        if (!m_running.load()) break;
+
+        bool anyReady = false;
+        for (const auto& t : pending) {
+            UpstreamNode node = FindUpstreamSnapshot(t.nodeId);
+            if (nodeReady[node.id]) {
+                anyReady = true;
+                break;
+            }
+        }
+
+        if (anyReady) {
+            auto running = EnumerateProcessesDetailed();
+            for (const auto& orig : pending) {
+                if (!m_running.load()) break;
+
+                TargetApp app;
+                bool stillEligible = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    for (const auto& cur : m_targets) {
+                        if (cur.id == orig.id && cur.autoLaunch) {
+                            app = cur;
+                            stillEligible = true;
+                            break;
+                        }
+                    }
+                }
+                if (!stillEligible) {
+                    handledIds.insert(orig.id);
+                    continue;
+                }
+
+                UpstreamNode resolved = FindUpstreamSnapshot(app.nodeId);
+                if (!nodeReady[resolved.id]) continue;
+
+                bool alreadyRunning = false;
+                if (!IsUwpTargetPath(app.path)) {
+                    const std::wstring key = NormalizePathKeyUtf8(app.path);
+                    for (const auto& p : running) {
+                        if (ProcessMatchesPath(p, key)) {
+                            alreadyRunning = true;
+                            break;
+                        }
+                    }
+                }
+                if (alreadyRunning) {
+                    handledIds.insert(app.id);
+                    AppendLogLine("[AutoLaunch] " + app.name + " already running; skipped");
+                    continue;
+                }
+
+                ProxyLaunchConfig lcfg;
+                BuildLaunchConfigForTarget(app, lcfg);
+                DWORD pid = 0;
+                std::string err;
+                if (LaunchProcessSuspendedAndInject(Utf8ToWide(app.path), Utf8ToWide(app.args), lcfg, pid, err)) {
+                    handledIds.insert(app.id);
+                    launchedCount++;
+                    if (app.autoTree && pid > 0) {
+                        ULONGLONG rootCreation = 0;
+                        GetProcessCreationTimeTicks(pid, rootCreation);
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        WatchedRoot wr;
+                        wr.rootPid = pid;
+                        wr.targetId = app.id;
+                        wr.knownPids[pid] = rootCreation;
+                        m_watchedRoots.push_back(std::move(wr));
+                    }
+                    AppendLogLine("[AutoLaunch] Launched & injected " + app.name +
+                        " (PID " + std::to_string(pid) + ") via " + lcfg.nodeName);
+                } else {
+                    handledIds.insert(app.id);
+                    AppendLogLine("[AutoLaunch] Failed to launch " + app.name + ": " + err);
+                }
+            }
+        }
+
+        if (GetTickCount64() >= deadlineMs) break;
+
+        {
+            std::unique_lock<std::mutex> lk(m_autostartMutex);
+            m_autostartCv.wait_for(lk, std::chrono::milliseconds(2000), [this] { return !m_running.load(); });
+        }
+    }
+
+    if (!m_running.load()) return;
+
+    int remaining = 0;
+    std::function<void(const std::string&, const json&)> notify;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& t : m_targets) {
+            if (t.autoLaunch && handledIds.count(t.id) == 0) remaining++;
+        }
+        notify = m_notifyCb;
+    }
+
+    if (remaining > 0) {
+        AppendLogLine("[AutoLaunch] Upstream readiness deadline expired; skipped remaining " +
+            std::to_string(remaining) + " app(s)");
+        if (notify) {
+            notify("autoLaunch", {
+                {"kind", "timeout"},
+                {"skipped", remaining},
+                {"launched", launchedCount}
+            });
+        }
+    } else if (launchedCount > 0) {
+        AppendLogLine("[AutoLaunch] Completed: launched " + std::to_string(launchedCount) + " app(s)");
+        if (notify) {
+            notify("autoLaunch", {
+                {"kind", "launched"},
+                {"count", launchedCount}
+            });
+        }
+    }
+}
+
 static std::string Base64EncodeAscii(const std::string& in) {
     static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -1513,6 +1763,7 @@ json Backend::BuildTargetsJson(const std::vector<RunningProcessItem>& running) {
             {"dnsMode", t.dnsMode},
             {"syncHandshake", t.syncHandshake},
             {"autoTree", t.autoTree},
+            {"autoLaunch", t.autoLaunch},
             {"udpMode", t.udpMode},
             {"routeProcesses", t.routeProcesses},
             {"directProcesses", t.directProcesses},
@@ -1765,7 +2016,8 @@ json Backend::BuildDashboardState(const std::vector<DWORD>& changed) {
             {"logLevel", m_settings.logLevel},
             {"minimizeToTray", m_settings.minimizeToTray},
             {"strictDns", m_settings.strictDns},
-            {"onboardingDone", m_settings.onboardingDone}
+            {"onboardingDone", m_settings.onboardingDone},
+            {"autoStart", [&]() { std::wstring v; return QueryWindowsAutoStart(v); }()}
         }},
         {"upstreams", upArr},
         {"activeUpstream", activeNode},
@@ -1926,6 +2178,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         app.dnsMode = params.value("dnsMode", "dot");
         app.syncHandshake = params.value("syncHandshake", false);
         app.autoTree = params.value("autoTree", true);
+        app.autoLaunch = params.value("autoLaunch", false);
         {
             std::string um = ToLowerAscii(params.value("udpMode", std::string("block_quic")));
             app.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
@@ -1961,6 +2214,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                     if (params.contains("dnsMode")) t.dnsMode = params.value("dnsMode", t.dnsMode);
                     if (params.contains("syncHandshake")) t.syncHandshake = params.value("syncHandshake", t.syncHandshake);
                     if (params.contains("autoTree")) t.autoTree = params.value("autoTree", t.autoTree);
+                    if (params.contains("autoLaunch")) t.autoLaunch = params.value("autoLaunch", t.autoLaunch);
                     if (params.contains("udpMode")) {
                         std::string um = ToLowerAscii(params.value("udpMode", t.udpMode));
                         t.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
@@ -2863,6 +3117,26 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
 #endif
     }
 
+    if (method == "system/getAutostart") {
+        std::wstring val;
+        bool enabled = QueryWindowsAutoStart(val);
+        return { {"ok", true}, {"enabled", enabled} };
+    }
+
+    if (method == "system/setAutostart") {
+        bool enable = params.value("enabled", false);
+        std::string err;
+        bool ok = SetWindowsAutoStart(enable, err);
+        if (ok) {
+            AppendLogLine(enable
+                ? "[AutoStart] Registered Windows login autostart (--autostart --minimized)"
+                : "[AutoStart] Removed Windows login autostart");
+        }
+        std::wstring val;
+        bool cur = QueryWindowsAutoStart(val);
+        return { {"ok", ok}, {"enabled", cur}, {"error", err}, {"state", BuildDashboardState()} };
+    }
+
     if (method == "service/status") {
         ServiceStatusInfo info = QueryWatchdogServiceStatus();
         return {
@@ -3294,6 +3568,7 @@ json Backend::ImportOfficialConfig(const std::string& customDirUtf8) {
                 if (dnsMode != "system") dnsMode = "dot";
                 bool syncHandshake = t.contains("sync") ? t.value("sync", false) : t.value("syncHandshake", false);
                 bool autoTree = t.contains("smart") ? t.value("smart", true) : t.value("autoTree", true);
+                bool autoLaunch = t.value("autoLaunch", false);
 
                 std::string derivedName = alias;
                 if (derivedName.empty()) {
@@ -3309,6 +3584,7 @@ json Backend::ImportOfficialConfig(const std::string& customDirUtf8) {
                     existing.dnsMode = dnsMode;
                     existing.syncHandshake = syncHandshake;
                     existing.autoTree = autoTree;
+                    existing.autoLaunch = autoLaunch;
                     targetsUpdated++;
                 } else {
                     TargetApp app;
@@ -3326,6 +3602,7 @@ json Backend::ImportOfficialConfig(const std::string& customDirUtf8) {
                     app.dnsMode = dnsMode;
                     app.syncHandshake = syncHandshake;
                     app.autoTree = autoTree;
+                    app.autoLaunch = autoLaunch;
                     existingTargetByKey[key] = m_targets.size();
                     m_targets.push_back(std::move(app));
                     targetsAdded++;
