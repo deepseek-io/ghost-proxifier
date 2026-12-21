@@ -752,7 +752,7 @@ void Backend::WatcherLoop() {
                 std::string childName = WideToUtf8(GetProcessImageName(cpid));
                 if (childName.empty()) childName = "unknown";
                 std::string err;
-                if (InjectProcessByPid(cpid, lcfg, err)) {
+                if (InjectProcessByPid(cpid, lcfg, err, false)) {
                     AppendLogLine("[Watch] Auto-injected child PID " + std::to_string(cpid) +
                         " (" + childName + ") for " + item.target.name);
                 } else {
@@ -2030,10 +2030,14 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         auto procs = EnumerateProcessesDetailed();
         std::vector<DWORD> changed;
         std::string lastErr;
+        bool elevAttempted = false;
         for (const auto& p : procs) {
             if (ProcessMatchesPath(p, targetKey) && !p.injected) {
-                if (InjectProcessByPid(p.pid, lcfg, lastErr)) {
+                bool allowElev = !elevAttempted;
+                if (InjectProcessByPid(p.pid, lcfg, lastErr, allowElev)) {
                     changed.push_back(p.pid);
+                } else if (allowElev) {
+                    elevAttempted = true;
                 }
             }
         }
@@ -2121,9 +2125,15 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
 
         int okCount = 0;
         std::string lastErr;
+        bool elevAttempted = false;
         for (DWORD p : pids) {
             if (!IsPidInjected(p)) {
-                if (InjectProcessByPid(p, lcfg, lastErr)) okCount++;
+                bool allowElev = !elevAttempted;
+                if (InjectProcessByPid(p, lcfg, lastErr, allowElev)) {
+                    okCount++;
+                } else if (allowElev) {
+                    elevAttempted = true;
+                }
             } else {
                 okCount++;
             }

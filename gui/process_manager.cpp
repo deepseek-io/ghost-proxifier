@@ -6,12 +6,14 @@
 #include <commdlg.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <aclapi.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 #include "process_manager.h"
@@ -23,6 +25,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return L"";
@@ -251,6 +254,47 @@ std::vector<DWORD> CollectProcessTree(DWORD rootPid) {
 // (which reads it synchronously in DllMain) has consumed it.
 static std::mutex g_injectMutex;
 
+static void EnsureIniAppContainerReadAcl(const std::wstring& iniPath) {
+    static std::mutex s_aclMutex;
+    static std::set<std::wstring> s_granted;
+
+    std::wstring key = ToLowerWide(iniPath);
+    {
+        std::lock_guard<std::mutex> lock(s_aclMutex);
+        if (s_granted.count(key)) return;
+        s_granted.insert(key);
+    }
+
+    BYTE sidBuf[SECURITY_MAX_SID_SIZE] = {};
+    DWORD sidSize = sizeof(sidBuf);
+    if (!CreateWellKnownSid(WinBuiltinAnyPackageSid, NULL, sidBuf, &sidSize)) {
+        return;
+    }
+
+    PACL pOldDacl = NULL;
+    PSECURITY_DESCRIPTOR pSd = NULL;
+    if (GetNamedSecurityInfoW(iniPath.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            NULL, NULL, &pOldDacl, NULL, &pSd) != ERROR_SUCCESS) {
+        return;
+    }
+
+    EXPLICIT_ACCESSW ea = {};
+    ea.grfAccessPermissions = FILE_GENERIC_READ;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea.Trustee.ptstrName = (LPWSTR)sidBuf;
+
+    PACL pNewDacl = NULL;
+    if (SetEntriesInAclW(1, &ea, pOldDacl, &pNewDacl) == ERROR_SUCCESS && pNewDacl) {
+        SetNamedSecurityInfoW((LPWSTR)iniPath.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            NULL, NULL, pNewDacl, NULL);
+        LocalFree(pNewDacl);
+    }
+    if (pSd) LocalFree(pSd);
+}
+
 bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg) {
     std::wstring iniPath = dllDir + L"ghost_config.ini";
     std::ofstream f(iniPath.c_str(), std::ios::out | std::ios::trunc);
@@ -271,6 +315,9 @@ bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg
     f.flush();
     bool ok = !f.fail();
     f.close();
+    if (ok) {
+        EnsureIniAppContainerReadAcl(iniPath);
+    }
     return ok && !f.fail();
 }
 
@@ -292,7 +339,7 @@ static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
     SetEnvironmentVariableA("GHOST_GUID", cfg.guid.empty() ? NULL : cfg.guid.c_str());
 }
 
-bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError) {
+bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError, bool allowElevation) {
     std::wstring exeDir = GetExeDirectory();
     bool target64 = IsPid64Bit(pid);
     std::wstring dllPath = exeDir + (target64 ? L"ghost_core_x64.dll" : L"ghost_core_x86.dll");
@@ -313,7 +360,7 @@ bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& ou
         return false;
     }
 
-    if (!InjectDllW(pid, dllPath.c_str())) {
+    if (!InjectDllExW(pid, dllPath.c_str(), allowElevation)) {
         outError = "Failed to inject PID " + std::to_string(pid) + " (try running as Administrator for elevated targets)";
         return false;
     }
@@ -432,7 +479,7 @@ bool LaunchProcessSuspendedAndInject(
         return false;
     }
 
-    if (!InjectDllW(pi.dwProcessId, dllPath.c_str())) {
+    if (!InjectDllExW(pi.dwProcessId, dllPath.c_str(), false)) {
         TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -501,7 +548,7 @@ bool LaunchProxyTerminal(bool usePowerShell, const ProxyLaunchConfig& cfg, DWORD
         return false;
     }
 
-    if (!InjectDllW(pi.dwProcessId, dllPath.c_str())) {
+    if (!InjectDllExW(pi.dwProcessId, dllPath.c_str(), false)) {
         TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);

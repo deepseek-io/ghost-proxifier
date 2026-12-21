@@ -73,7 +73,7 @@ bool GetProcessCreationTimeTicks(DWORD pid, ULONGLONG& outCreationTick);
 bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg);
 
 // Inject into an already-running process (cross-arch safe via ghost_launcher)
-bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError);
+bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError, bool allowElevation = true);
 
 // Launch a new target suspended with per-target GHOST_* environment, inject, and resume
 bool LaunchProcessSuspendedAndInject(

@@ -34,8 +34,14 @@ int wmain(int argc, wchar_t* argv[]) {
     // (e.g. MS Edge renderer/utility processes).
     EnableDebugPrivilege();
 
-    HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-    if (!h) return 2;
+    HANDLE h = OpenProcess(
+        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+        FALSE, pid);
+    if (!h) {
+        DWORD err = GetLastError();
+        return (err == ERROR_ACCESS_DENIED) ? 2 : 10;
+    }
 
     // C-18: LoadLibraryW with the UTF-16 path. The ANSI round-trip broke any
     // install path containing characters outside the system code page.

@@ -3,12 +3,16 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <aclapi.h>
 #include <algorithm>
+#include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 #define GHOST_INJECTOR_EXPORTS
 #include "ghost_injector.h"
@@ -35,13 +39,84 @@ static const DWORD kLauncherTimeoutMs   = 15000;
 
 // Exit code only counts once the launcher has really exited; a timed-out
 // wait used to read STILL_ACTIVE and trigger another (elevated) attempt.
-static bool WaitLauncherSucceeded(HANDLE hProcess) {
+static bool WaitLauncherSucceeded(HANDLE hProcess, DWORD* outExitCode) {
+    if (outExitCode) *outExitCode = 1;
     if (WaitForSingleObject(hProcess, kLauncherTimeoutMs) != WAIT_OBJECT_0) return false;
     DWORD exitCode = 1;
-    return GetExitCodeProcess(hProcess, &exitCode) && exitCode == 0;
+    if (!GetExitCodeProcess(hProcess, &exitCode)) return false;
+    if (outExitCode) *outExitCode = exitCode;
+    return exitCode == 0;
 }
 
-static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIsWow64, bool elevated) {
+static bool IsCurrentProcessElevated() {
+    HANDLE hToken = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) return false;
+    TOKEN_ELEVATION elev = {};
+    DWORD len = 0;
+    bool elevated = false;
+    if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &len)) {
+        elevated = (elev.TokenIsElevated != 0);
+    }
+    CloseHandle(hToken);
+    return elevated;
+}
+
+static bool IsProcessAlive(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) {
+        // Access denied means the process exists at higher/protected privilege.
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    bool alive = (WaitForSingleObject(h, 0) == WAIT_TIMEOUT);
+    CloseHandle(h);
+    return alive;
+}
+
+static void EnsureAppContainerReadAcl(const std::wstring& filePath, DWORD accessMask) {
+    static std::mutex s_aclMutex;
+    static std::set<std::wstring> s_granted;
+
+    std::wstring key = filePath;
+    std::transform(key.begin(), key.end(), key.begin(), ::towlower);
+    {
+        std::lock_guard<std::mutex> lock(s_aclMutex);
+        if (s_granted.count(key)) return;
+        s_granted.insert(key);
+    }
+
+    BYTE sidBuf[SECURITY_MAX_SID_SIZE] = {};
+    DWORD sidSize = sizeof(sidBuf);
+    if (!CreateWellKnownSid(WinBuiltinAnyPackageSid, NULL, sidBuf, &sidSize)) {
+        return;
+    }
+
+    PACL pOldDacl = NULL;
+    PSECURITY_DESCRIPTOR pSd = NULL;
+    if (GetNamedSecurityInfoW(filePath.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            NULL, NULL, &pOldDacl, NULL, &pSd) != ERROR_SUCCESS) {
+        return;
+    }
+
+    EXPLICIT_ACCESSW ea = {};
+    ea.grfAccessPermissions = accessMask;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea.Trustee.ptstrName = (LPWSTR)sidBuf;
+
+    PACL pNewDacl = NULL;
+    if (SetEntriesInAclW(1, &ea, pOldDacl, &pNewDacl) == ERROR_SUCCESS && pNewDacl) {
+        SetNamedSecurityInfoW((LPWSTR)filePath.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            NULL, NULL, pNewDacl, NULL);
+        LocalFree(pNewDacl);
+    }
+    if (pSd) LocalFree(pSd);
+}
+
+static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIsWow64, bool elevated, DWORD* outExitCode) {
+    if (outExitCode) *outExitCode = 1;
     std::wstring launcherPath = GetSiblingExecutablePath(targetIsWow64 ? L"ghost_launcher_x86.exe" : L"ghost_launcher_x64.exe");
     std::wstring params = std::to_wstring(pid) + L" \"" + dllPath + L"\"";
 
@@ -54,10 +129,11 @@ static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIs
         sei.nShow = SW_HIDE;
 
         if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+            if (outExitCode) *outExitCode = 2;
             return false;
         }
 
-        bool ok = WaitLauncherSucceeded(sei.hProcess);
+        bool ok = WaitLauncherSucceeded(sei.hProcess, outExitCode);
         CloseHandle(sei.hProcess);
         return ok;
     }
@@ -72,7 +148,7 @@ static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIs
         return false;
     }
 
-    bool ok = WaitLauncherSucceeded(pi.hProcess);
+    bool ok = WaitLauncherSucceeded(pi.hProcess, outExitCode);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return ok;
@@ -94,18 +170,24 @@ static void EnableDebugPrivilege() {
     CloseHandle(hToken);
 }
 
-static bool DirectInjectDllW(DWORD pid, const wchar_t* dllPath) {
+static bool DirectInjectDllW(DWORD pid, const wchar_t* dllPath, DWORD* outResult) {
+    if (outResult) *outResult = 1;
     EnableDebugPrivilege();
     HANDLE h = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
         PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
         FALSE, pid);
-    if (!h) return false;
+    if (!h) {
+        DWORD err = GetLastError();
+        if (outResult) *outResult = (err == ERROR_ACCESS_DENIED) ? 2 : 10;
+        return false;
+    }
 
     // C-18: LoadLibraryW + UTF-16 path (no lossy CP_ACP conversion).
     void* loadLibraryAddr = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
     if (!loadLibraryAddr) {
         CloseHandle(h);
+        if (outResult) *outResult = 3;
         return false;
     }
 
@@ -113,12 +195,14 @@ static bool DirectInjectDllW(DWORD pid, const wchar_t* dllPath) {
     void* m = VirtualAllocEx(h, NULL, pathBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!m) {
         CloseHandle(h);
+        if (outResult) *outResult = 4;
         return false;
     }
 
     if (!WriteProcessMemory(h, m, dllPath, pathBytes, NULL)) {
         VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
+        if (outResult) *outResult = 5;
         return false;
     }
 
@@ -133,11 +217,13 @@ static bool DirectInjectDllW(DWORD pid, const wchar_t* dllPath) {
         // C-13: never free the path while the remote thread may still read it.
         if (waitResult == WAIT_OBJECT_0) VirtualFreeEx(h, m, 0, MEM_RELEASE);
         CloseHandle(h);
+        if (outResult) *outResult = ok ? 0 : (waitResult == WAIT_TIMEOUT ? 9 : 8);
         return ok;
     }
 
     VirtualFreeEx(h, m, 0, MEM_RELEASE);
     CloseHandle(h);
+    if (outResult) *outResult = 6;
     return false;
 }
 
@@ -179,16 +265,49 @@ GHOST_API bool IsDllLoadedW(DWORD pid, const wchar_t* dllName) {
     return found;
 }
 
-GHOST_API bool InjectDllW(DWORD pid, const wchar_t* dllPath) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-    if (!h) return false;
+GHOST_API bool InjectDllExW(DWORD pid, const wchar_t* dllPath, bool allowElevation) {
+    if (!dllPath || pid == 0 || pid == GetCurrentProcessId()) return false;
+
+    // Allow AppContainer / sandboxed child processes to read and load both core DLLs.
+    EnsureAppContainerReadAcl(dllPath, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+    std::wstring dllDirStr(dllPath);
+    size_t sep = dllDirStr.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) {
+        std::wstring sibDir = dllDirStr.substr(0, sep + 1);
+        std::wstring x64Dll = sibDir + L"ghost_core_x64.dll";
+        std::wstring x86Dll = sibDir + L"ghost_core_x86.dll";
+        if (GetFileAttributesW(x64Dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            EnsureAppContainerReadAcl(x64Dll, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+        }
+        if (GetFileAttributesW(x86Dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            EnsureAppContainerReadAcl(x86Dll, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+        }
+    }
+
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED) {
+            return false; // Target exited or invalid PID; never escalate.
+        }
+        if (!allowElevation || IsCurrentProcessElevated()) {
+            return false;
+        }
+        // Unable to inspect WOW64 without admin; try x64 elevated launcher only when permitted.
+        DWORD elevExit = 1;
+        return RunLauncherInjector(pid, dllPath, false, true, &elevExit);
+    }
 
     // Safety check: Don't inject into Ghost's own processes
     wchar_t processPath[MAX_PATH] = { 0 };
-    if (GetModuleFileNameExW(h, NULL, processPath, MAX_PATH)) {
-        std::wstring wsPath = processPath;
+    DWORD pathLen = MAX_PATH;
+    if (QueryFullProcessImageNameW(h, 0, processPath, &pathLen)) {
+        std::wstring wsPath(processPath, pathLen);
         std::transform(wsPath.begin(), wsPath.end(), wsPath.begin(), ::tolower);
-        if (wsPath.find(L"ghost-proxifier.exe") != std::wstring::npos) {
+        if (wsPath.find(L"ghost-proxifier.exe") != std::wstring::npos ||
+            wsPath.find(L"ghost-proxifier-gui.exe") != std::wstring::npos ||
+            wsPath.find(L"ghost_launcher_x64.exe") != std::wstring::npos ||
+            wsPath.find(L"ghost_launcher_x86.exe") != std::wstring::npos) {
             CloseHandle(h);
             return false;
         }
@@ -212,13 +331,30 @@ GHOST_API bool InjectDllW(DWORD pid, const wchar_t* dllPath) {
     }
 
     if (isWow64) {
-        if (RunLauncherInjector(pid, dllPath, true, false) || loaded()) return true;
-        return RunLauncherInjector(pid, dllPath, true, true) || loaded();
+        DWORD launcherExit = 1;
+        if (RunLauncherInjector(pid, dllPath, true, false, &launcherExit) || loaded()) return true;
+        if (allowElevation && !IsCurrentProcessElevated() && launcherExit == 2 && IsProcessAlive(pid)) {
+            return RunLauncherInjector(pid, dllPath, true, true, &launcherExit) || loaded();
+        }
+        return false;
     }
 
-    if (DirectInjectDllW(pid, dllPath) || loaded()) return true;
-    if (RunLauncherInjector(pid, dllPath, false, false) || loaded()) return true;
-    return RunLauncherInjector(pid, dllPath, false, true) || loaded();
+    DWORD directErr = 1;
+    if (DirectInjectDllW(pid, dllPath, &directErr) || loaded()) return true;
+    // Only retry via launcher when the direct open hit access denied (not when the
+    // target already exited or LoadLibraryW failed inside the target).
+    if (directErr != 2) return false;
+
+    DWORD launcherExit = 1;
+    if (RunLauncherInjector(pid, dllPath, false, false, &launcherExit) || loaded()) return true;
+    if (allowElevation && !IsCurrentProcessElevated() && launcherExit == 2 && IsProcessAlive(pid)) {
+        return RunLauncherInjector(pid, dllPath, false, true, &launcherExit) || loaded();
+    }
+    return false;
+}
+
+GHOST_API bool InjectDllW(DWORD pid, const wchar_t* dllPath) {
+    return InjectDllExW(pid, dllPath, true);
 }
 
 GHOST_API int GetInjectedProcessesW(DWORD* pids, int maxCount, const wchar_t* dllName) {
