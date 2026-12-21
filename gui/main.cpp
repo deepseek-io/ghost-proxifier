@@ -4,6 +4,7 @@
 #include <gdiplus.h>
 #include <dwmapi.h>
 
+#include <cwchar>
 #include <memory>
 #include <vector>
 

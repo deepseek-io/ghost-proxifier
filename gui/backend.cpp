@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <cwctype>
@@ -104,7 +105,7 @@ static bool QueryWindowsAutoStart(std::wstring& outValue) {
     DWORD type = 0;
     DWORD cb = sizeof(buf) - sizeof(wchar_t);
     LSTATUS st = RegQueryValueExW(hKey, L"GhostProxifier", NULL, &type, (LPBYTE)buf, &cb);
-    RegCloseHandle(hKey);
+    RegCloseKey(hKey);
     if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
     outValue = buf;
     return !outValue.empty();
@@ -124,14 +125,14 @@ static bool SetWindowsAutoStart(bool enable, std::string& outErr) {
         wchar_t exeBuf[MAX_PATH] = {};
         DWORD len = GetModuleFileNameW(NULL, exeBuf, MAX_PATH);
         if (len == 0 || len >= MAX_PATH) {
-            RegCloseHandle(hKey);
+            RegCloseKey(hKey);
             outErr = "获取当前可执行文件路径失败";
             return false;
         }
         std::wstring cmd = L"\"" + std::wstring(exeBuf, len) + L"\" --autostart --minimized";
         DWORD cb = (DWORD)((cmd.size() + 1) * sizeof(wchar_t));
         st = RegSetValueExW(hKey, L"GhostProxifier", 0, REG_SZ, (const BYTE*)cmd.c_str(), cb);
-        RegCloseHandle(hKey);
+        RegCloseKey(hKey);
         if (st != ERROR_SUCCESS) {
             outErr = "写入开机启动注册表失败 (error " + std::to_string(st) + ")";
             return false;
@@ -139,7 +140,7 @@ static bool SetWindowsAutoStart(bool enable, std::string& outErr) {
         return true;
     }
     st = RegDeleteValueW(hKey, L"GhostProxifier");
-    RegCloseHandle(hKey);
+    RegCloseKey(hKey);
     if (st != ERROR_SUCCESS && st != ERROR_FILE_NOT_FOUND) {
         outErr = "删除开机启动注册表项失败 (error " + std::to_string(st) + ")";
         return false;
