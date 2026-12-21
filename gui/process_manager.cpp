@@ -19,6 +19,7 @@
 #include "process_manager.h"
 #include "ghost_injector.h"
 #include "ghost_control.h"
+#include <nlohmann/json.hpp>
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -436,6 +437,22 @@ static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& 
     return block;
 }
 
+bool IsUwpTargetPath(const std::string& path) {
+    return path.rfind("uwp:", 0) == 0 || path.rfind("UWP:", 0) == 0 ||
+           path.rfind("shell:AppsFolder\\", 0) == 0;
+}
+
+bool IsUwpTargetPathW(const std::wstring& path) {
+    return _wcsnicmp(path.c_str(), L"uwp:", 4) == 0 ||
+           _wcsnicmp(path.c_str(), L"shell:AppsFolder\\", 17) == 0;
+}
+
+static std::wstring ExtractUwpAumidW(const std::wstring& path) {
+    if (_wcsnicmp(path.c_str(), L"uwp:", 4) == 0) return path.substr(4);
+    if (_wcsnicmp(path.c_str(), L"shell:AppsFolder\\", 17) == 0) return path.substr(17);
+    return path;
+}
+
 ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath);
 
 bool LaunchProcessSuspendedAndInject(
@@ -445,6 +462,58 @@ bool LaunchProcessSuspendedAndInject(
     DWORD& outPid,
     std::string& outError) {
     outPid = 0;
+
+    if (IsUwpTargetPathW(exePath)) {
+        std::wstring aumid = ExtractUwpAumidW(exePath);
+        std::wstring exeDir = GetExeDirectory();
+        std::wstring helper = exeDir + L"ghost_launcher_uwp.exe";
+        if (GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            outError = "UWP launcher not found: " + WideToUtf8(helper);
+            return false;
+        }
+        wchar_t tmpDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmpDir);
+        std::wstring pidFile = std::wstring(tmpDir) + L"ghost_uwp_pid_" + std::to_wstring(GetTickCount64()) + L".txt";
+
+        std::lock_guard<std::mutex> injectLock(g_injectMutex);
+        if (!WriteDllConfigFile(exeDir, cfg)) {
+            outError = "Failed to write ghost_config.ini for UWP launch";
+            return false;
+        }
+
+        std::wstring cmd = L"\"" + helper + L"\" --launch \"" + aumid + L"\"";
+        if (!args.empty()) cmd += L" --args \"" + args + L"\"";
+        cmd += L" --pid-out \"" + pidFile + L"\"";
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessW(helper.c_str(), cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, exeDir.c_str(), &si, &pi)) {
+            DeleteFileW(pidFile.c_str());
+            outError = "Failed to start ghost_launcher_uwp.exe";
+            return false;
+        }
+        DWORD w = WaitForSingleObject(pi.hProcess, 15000);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+
+        std::ifstream pf(pidFile.c_str());
+        if (pf.is_open()) {
+            unsigned long parsed = 0;
+            if (pf >> parsed) outPid = (DWORD)parsed;
+            pf.close();
+        }
+        DeleteFileW(pidFile.c_str());
+
+        if (w != WAIT_OBJECT_0 || exitCode != 0 || outPid == 0) {
+            outError = "UWP launch/injection failed (code " + std::to_string(exitCode) + ")";
+            return false;
+        }
+        return true;
+    }
 
     std::wstring effectivePath = exePath;
     std::wstring effectiveArgs = args;
@@ -942,12 +1011,175 @@ std::vector<DiscoveredAppItem> ScanInstalledApps() {
     ScanUninstallRegistryHive(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, out, dedupIndex);
     ScanUninstallRegistryHive(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, out, dedupIndex);
 
+    for (auto& uwpItem : ScanUwpAppsViaHelper()) {
+        std::wstring dedupKey = ToLowerWide(Utf8ToWide(uwpItem.path)) + L"|";
+        if (dedupIndex.find(dedupKey) == dedupIndex.end()) {
+            dedupIndex[dedupKey] = out.size();
+            out.push_back(std::move(uwpItem));
+        }
+    }
+
     std::sort(out.begin(), out.end(), [](const DiscoveredAppItem& a, const DiscoveredAppItem& b) {
         return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
     });
 
     if (SUCCEEDED(coHr)) CoUninitialize();
     return out;
+}
+
+std::vector<DiscoveredAppItem> ScanUwpAppsViaHelper() {
+    std::vector<DiscoveredAppItem> out;
+    std::wstring helper = GetExeDirectory() + L"ghost_launcher_uwp.exe";
+    if (GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) return out;
+
+    wchar_t tmpDir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring outFile = std::wstring(tmpDir) + L"ghost_uwp_apps_" + std::to_wstring(GetTickCount64()) + L".json";
+
+    std::wstring cmd = L"\"" + helper + L"\" --discover --out \"" + outFile + L"\"";
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(helper.c_str(), cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 8000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+
+    std::ifstream f(outFile.c_str(), std::ios::binary);
+    if (f.is_open()) {
+        try {
+            nlohmann::json arr = nlohmann::json::parse(f);
+            if (arr.is_array()) {
+                for (const auto& el : arr) {
+                    if (!el.is_object()) continue;
+                    std::string name = el.value("name", "");
+                    std::string aumid = el.value("aumid", "");
+                    if (name.empty() || aumid.empty()) continue;
+                    DiscoveredAppItem item;
+                    item.name = name;
+                    item.path = "uwp:" + aumid;
+                    item.source = "微软商店";
+                    out.push_back(std::move(item));
+                }
+            }
+        } catch (...) {
+        }
+        f.close();
+    }
+    DeleteFileW(outFile.c_str());
+    return out;
+}
+
+ServiceStatusInfo QueryWatchdogServiceStatus() {
+    ServiceStatusInfo info;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (scm) {
+        SC_HANDLE svc = OpenServiceW(scm, L"GhostProxifier", SERVICE_QUERY_STATUS);
+        if (svc) {
+            info.installed = true;
+            SERVICE_STATUS_PROCESS ssp = {};
+            DWORD needed = 0;
+            if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &needed)) {
+                info.running = (ssp.dwCurrentState == SERVICE_RUNNING);
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+    }
+
+    if (info.running && WaitNamedPipeW(L"\\\\.\\pipe\\GhostProxifier_Broker", 20)) {
+        HANDLE hp = CreateFileW(L"\\\\.\\pipe\\GhostProxifier_Broker", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hp != INVALID_HANDLE_VALUE) {
+            const char* ping = "PING\n";
+            DWORD written = 0, readBytes = 0;
+            char resp[64] = {};
+            if (WriteFile(hp, ping, (DWORD)strlen(ping), &written, NULL) &&
+                ReadFile(hp, resp, sizeof(resp) - 1, &readBytes, NULL) &&
+                strncmp(resp, "OK", 2) == 0) {
+                info.brokerConnected = true;
+            }
+            CloseHandle(hp);
+        }
+    }
+    return info;
+}
+
+bool InstallOrUninstallWatchdogService(bool install, std::string& outError) {
+    std::wstring dir = GetExeDirectory();
+    std::wstring watchdog = dir + L"ghost_watchdog.exe";
+    if (GetFileAttributesW(watchdog.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        outError = "未找到 ghost_watchdog.exe";
+        return false;
+    }
+    std::wstring cleanDir = dir;
+    while (!cleanDir.empty() && (cleanDir.back() == L'\\' || cleanDir.back() == L'/')) cleanDir.pop_back();
+    std::wstring params = install
+        ? (L"--install-service --source-dir \"" + cleanDir + L"\"")
+        : L"--uninstall-service";
+
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = watchdog.c_str();
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        DWORD err = GetLastError();
+        outError = (err == ERROR_CANCELLED) ? "用户取消了管理员授权" : ("提权启动失败 (error " + std::to_string(err) + ")");
+        return false;
+    }
+    WaitForSingleObject(sei.hProcess, 15000);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(sei.hProcess, &exitCode);
+    CloseHandle(sei.hProcess);
+    if (exitCode != 0) {
+        outError = "服务操作失败 (code " + std::to_string(exitCode) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool StartOrStopWatchdogService(bool start, std::string& outError) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) {
+        outError = "无法打开服务管理器";
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, L"GhostProxifier", SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        outError = "服务尚未安装";
+        return false;
+    }
+    bool ok = false;
+    if (start) {
+        if (StartServiceW(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+            ok = true;
+        } else {
+            // Standard users typically lack SERVICE_START ACL; re-apply via elevated watchdog.
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return InstallOrUninstallWatchdogService(true, outError);
+        }
+    } else {
+        SERVICE_STATUS ss = {};
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
+            ok = true;
+        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            outError = "停止系统服务需要管理员权限（或可直接点击卸载服务）";
+            return false;
+        } else {
+            outError = "停止服务失败 (error " + std::to_string(GetLastError()) + ")";
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
 }
 
 std::wstring ShowOpenTargetFileDialog(HWND owner) {
@@ -999,7 +1231,7 @@ static bool GetPngEncoderClsid(CLSID* outClsid) {
 }
 
 std::string ExtractIconDataUri(const std::wstring& exePath) {
-    if (exePath.empty()) return "";
+    if (exePath.empty() || IsUwpTargetPathW(exePath)) return "";
     static std::mutex s_iconMutex;
     static std::map<std::wstring, std::string> s_iconCache;
 

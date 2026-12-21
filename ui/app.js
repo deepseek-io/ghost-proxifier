@@ -743,6 +743,33 @@
     if (document.activeElement !== urlInput) urlInput.value = s.checkUrl || 'http://www.google.com/generate_204';
     document.getElementById('setCheckInterval').value = String(s.checkIntervalSec ?? 60);
     document.getElementById('setLogLevel').value = s.logLevel || 'info';
+
+    const svc = appState.service || {};
+    const svcBadge = document.getElementById('svcStatusBadge');
+    const btnInst = document.getElementById('btnSvcInstall');
+    const btnStart = document.getElementById('btnSvcStart');
+    const btnUninst = document.getElementById('btnSvcUninstall');
+    if (svcBadge && btnInst && btnStart && btnUninst) {
+      if (!svc.installed) {
+        svcBadge.textContent = tr('set.svcNotInstalled');
+        svcBadge.className = 'badge badge-gray';
+        btnInst.classList.remove('hidden');
+        btnStart.classList.add('hidden');
+        btnUninst.classList.add('hidden');
+      } else if (!svc.running) {
+        svcBadge.textContent = tr('set.svcStopped');
+        svcBadge.className = 'badge badge-red';
+        btnInst.classList.add('hidden');
+        btnStart.classList.remove('hidden');
+        btnUninst.classList.remove('hidden');
+      } else {
+        svcBadge.textContent = tr(svc.brokerConnected ? 'set.svcRunning' : 'set.svcRunningNoPipe');
+        svcBadge.className = 'badge badge-green';
+        btnInst.classList.add('hidden');
+        btnStart.classList.add('hidden');
+        btnUninst.classList.remove('hidden');
+      }
+    }
   }
 
   // G-09: per-second ticks only re-render what is on screen. Hidden pages are
@@ -1241,7 +1268,8 @@
       '开始菜单': 'modal.disc.srcStart',
       '公共开始菜单': 'modal.disc.srcPubStart',
       '本地安装': 'modal.disc.srcLocal',
-      '注册表安装': 'modal.disc.srcReg'
+      '注册表安装': 'modal.disc.srcReg',
+      '微软商店': 'modal.disc.srcStore'
     };
     return map[src] ? tr(map[src]) : src;
   }
@@ -2215,6 +2243,64 @@
   document.getElementById('btnObFinish').addEventListener('click', () => finishOnboarding(true));
   document.getElementById('btnObSkipFinish').addEventListener('click', () => finishOnboarding(false));
   document.getElementById('btnObSkipTop').addEventListener('click', () => finishOnboarding(false));
+
+  // Service Broker & Self-Update Controls
+  let pendingUpdateUrl = '';
+  document.getElementById('btnSvcInstall').addEventListener('click', async () => {
+    const res = await rpc('service/install');
+    if (res.state) applyState(res.state);
+    showToast(res.ok ? tr('set.svcRunning') : (res.error || tr('toast.opFail')), !res.ok);
+  });
+  document.getElementById('btnSvcStart').addEventListener('click', async () => {
+    const res = await rpc('service/start');
+    if (res.state) applyState(res.state);
+    showToast(res.ok ? tr('set.svcRunning') : (res.error || tr('toast.opFail')), !res.ok);
+  });
+  document.getElementById('btnSvcUninstall').addEventListener('click', async () => {
+    const res = await rpc('service/uninstall');
+    if (res.state) applyState(res.state);
+    showToast(res.ok ? tr('set.svcNotInstalled') : (res.error || tr('toast.opFail')), !res.ok);
+  });
+  document.getElementById('btnCheckUpdate').addEventListener('click', async () => {
+    const btn = document.getElementById('btnCheckUpdate');
+    const badge = document.getElementById('updStatusBadge');
+    const desc = document.getElementById('updDescText');
+    const applyBtn = document.getElementById('btnApplyUpdate');
+    btn.disabled = true;
+    btn.textContent = tr('set.updChecking');
+    try {
+      const res = await rpc('app/checkUpdate');
+      if (!res.ok) {
+        showToast(res.error || tr('toast.opFail'), true);
+        return;
+      }
+      if (res.hasUpdate && res.downloadUrl) {
+        pendingUpdateUrl = res.downloadUrl;
+        badge.textContent = res.latestVersion;
+        badge.className = 'badge badge-green';
+        desc.textContent = tr('set.updFound', { ver: res.latestVersion, name: res.assetName || '' });
+        applyBtn.classList.remove('hidden');
+      } else {
+        pendingUpdateUrl = '';
+        badge.textContent = res.latestVersion || 'v1.0.0-gui';
+        badge.className = 'badge badge-gray';
+        desc.textContent = tr('set.updLatest');
+        applyBtn.classList.add('hidden');
+        showToast(tr('set.updLatest'));
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = tr('set.updCheck');
+    }
+  });
+  document.getElementById('btnApplyUpdate').addEventListener('click', async () => {
+    if (!pendingUpdateUrl) return;
+    showToast(tr('set.updApplying'));
+    const res = await rpc('app/applyUpdate', { downloadUrl: pendingUpdateUrl });
+    if (!res.ok) {
+      showToast(res.error || tr('toast.opFail'), true);
+    }
+  });
 
   // Bridge listener
   if (window.chrome && window.chrome.webview) {

@@ -97,6 +97,21 @@ bool EjectProcessByPid(DWORD pid, std::string& outError);
 // Terminate process
 bool TerminateProcessByPid(DWORD pid, std::string& outError);
 
+// Windows Service Broker (ghost_watchdog.exe)
+struct ServiceStatusInfo {
+    bool installed = false;
+    bool running = false;
+    bool brokerConnected = false;
+};
+ServiceStatusInfo QueryWatchdogServiceStatus();
+bool InstallOrUninstallWatchdogService(bool install, std::string& outError);
+bool StartOrStopWatchdogService(bool start, std::string& outError);
+
+// Store / UWP helpers
+bool IsUwpTargetPath(const std::string& path);
+bool IsUwpTargetPathW(const std::wstring& path);
+std::vector<DiscoveredAppItem> ScanUwpAppsViaHelper();
+
 // Resolve .lnk shortcut target & args via COM IShellLinkW
 ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath);
 

@@ -504,6 +504,37 @@
             </label>
           </div>
 
+          <div class="setting-group-title" data-i18n="set.grpService">安全与系统服务</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">
+                <span data-i18n="set.svcTitle">GhostProxifier 后台代理服务</span>
+                <span class="badge badge-gray" id="svcStatusBadge" style="margin-left:8px;">未安装</span>
+              </div>
+              <div class="setting-desc" data-i18n="set.svcDesc">安装系统服务后，注入跨权限进程无需再弹出 UAC 确认框；节点密码已通过 Windows DPAPI 自动加密存储。</div>
+            </div>
+            <div class="inline-form">
+              <button class="btn primary small-btn" id="btnSvcInstall" data-i18n="set.svcInstall">安装并启动</button>
+              <button class="btn ghost small-btn hidden" id="btnSvcStart" data-i18n="set.svcStart">启动服务</button>
+              <button class="btn danger-ghost small-btn hidden" id="btnSvcUninstall" data-i18n="set.svcUninstall">卸载服务</button>
+            </div>
+          </div>
+
+          <div class="setting-group-title" data-i18n="set.grpUpdate">应用更新</div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title">
+                <span data-i18n="set.updTitle">检查新版本</span>
+                <span class="badge badge-gray" id="updStatusBadge" style="margin-left:8px;">v1.0.0-gui</span>
+              </div>
+              <div class="setting-desc" id="updDescText" data-i18n="set.updDesc">从 GitHub Releases 检查更新包并自动完成原子替换与重启。</div>
+            </div>
+            <div class="inline-form">
+              <button class="btn ghost" id="btnCheckUpdate" data-i18n="set.updCheck">检查更新</button>
+              <button class="btn primary hidden" id="btnApplyUpdate" data-i18n="set.updApply">立即更新</button>
+            </div>
+          </div>
+
           <div class="setting-group-title" id="settingsMigrationTitle" data-i18n="set.grpMigrate">配置迁移</div>
           <div class="setting-card" id="settingsMigrationCard">
             <div class="setting-info">
@@ -748,6 +779,7 @@
           <option value="公共开始菜单" data-i18n="modal.disc.srcPubStart">公共开始菜单</option>
           <option value="本地安装" data-i18n="modal.disc.srcLocal">本地安装</option>
           <option value="注册表安装" data-i18n="modal.disc.srcReg">系统安装</option>
+          <option value="微软商店" data-i18n="modal.disc.srcStore">微软商店</option>
         </select>
         <label class="checkbox-row" style="margin: 0;">
           <input type="checkbox" id="discoverHideAdded" checked />

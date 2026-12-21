@@ -29,6 +29,18 @@ target_link_libraries(ghost_dns_dump ws2_32)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set_target_properties(ghost_core PROPERTIES OUTPUT_NAME "ghost_core_x64")
     set_target_properties(ghost_launcher PROPERTIES OUTPUT_NAME "ghost_launcher_x64")
+
+    add_executable(ghost_watchdog WIN32 ghost_watchdog.cpp)
+    target_link_libraries(ghost_watchdog advapi32 psapi shell32)
+    set_target_properties(ghost_watchdog PROPERTIES OUTPUT_NAME "ghost_watchdog")
+
+    add_executable(ghost_launcher_uwp WIN32 ghost_launcher_uwp.cpp)
+    target_link_libraries(ghost_launcher_uwp ghost_injector advapi32 ole32 propsys shell32 uuid)
+    set_target_properties(ghost_launcher_uwp PROPERTIES OUTPUT_NAME "ghost_launcher_uwp")
+
+    add_executable(ghost_updater WIN32 ghost_updater.cpp)
+    target_link_libraries(ghost_updater advapi32 shell32)
+    set_target_properties(ghost_updater PROPERTIES OUTPUT_NAME "ghost_updater")
 else()
     set_target_properties(ghost_core PROPERTIES OUTPUT_NAME "ghost_core_x86")
     set_target_properties(ghost_launcher PROPERTIES OUTPUT_NAME "ghost_launcher_x86")

@@ -72,6 +72,8 @@ target_link_libraries(ghost-proxifier-gui PRIVATE
     dwmapi
     uxtheme
     advapi32
+    crypt32
+    winhttp
     version
 )
 

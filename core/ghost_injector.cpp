@@ -115,6 +115,37 @@ static void EnsureAppContainerReadAcl(const std::wstring& filePath, DWORD access
     if (pSd) LocalFree(pSd);
 }
 
+static std::string WideToUtf8Simple(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    if (n <= 0) return "";
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &out[0], n, NULL, NULL);
+    return out;
+}
+
+static bool TryBrokerInjectW(DWORD pid, const wchar_t* dllPath) {
+    const wchar_t* kPipeName = L"\\\\.\\pipe\\GhostProxifier_Broker";
+    if (!WaitNamedPipeW(kPipeName, 120)) return false;
+
+    HANDLE hPipe = CreateFileW(
+        kPipeName, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
+
+    std::string req = "INJECT " + std::to_string(pid) + " " + WideToUtf8Simple(dllPath) + "\n";
+    DWORD written = 0;
+    bool ok = false;
+    if (WriteFile(hPipe, req.data(), (DWORD)req.size(), &written, NULL) && written == req.size()) {
+        char resp[256] = {};
+        DWORD readBytes = 0;
+        if (ReadFile(hPipe, resp, sizeof(resp) - 1, &readBytes, NULL) && readBytes > 0) {
+            if (strncmp(resp, "OK", 2) == 0) ok = true;
+        }
+    }
+    CloseHandle(hPipe);
+    return ok;
+}
+
 static bool RunLauncherInjector(DWORD pid, const wchar_t* dllPath, bool targetIsWow64, bool elevated, DWORD* outExitCode) {
     if (outExitCode) *outExitCode = 1;
     std::wstring launcherPath = GetSiblingExecutablePath(targetIsWow64 ? L"ghost_launcher_x86.exe" : L"ghost_launcher_x64.exe");
@@ -290,6 +321,7 @@ GHOST_API bool InjectDllExW(DWORD pid, const wchar_t* dllPath, bool allowElevati
         if (err != ERROR_ACCESS_DENIED) {
             return false; // Target exited or invalid PID; never escalate.
         }
+        if (TryBrokerInjectW(pid, dllPath)) return true;
         if (!allowElevation || IsCurrentProcessElevated()) {
             return false;
         }
@@ -307,7 +339,10 @@ GHOST_API bool InjectDllExW(DWORD pid, const wchar_t* dllPath, bool allowElevati
         if (wsPath.find(L"ghost-proxifier.exe") != std::wstring::npos ||
             wsPath.find(L"ghost-proxifier-gui.exe") != std::wstring::npos ||
             wsPath.find(L"ghost_launcher_x64.exe") != std::wstring::npos ||
-            wsPath.find(L"ghost_launcher_x86.exe") != std::wstring::npos) {
+            wsPath.find(L"ghost_launcher_x86.exe") != std::wstring::npos ||
+            wsPath.find(L"ghost_launcher_uwp.exe") != std::wstring::npos ||
+            wsPath.find(L"ghost_watchdog.exe") != std::wstring::npos ||
+            wsPath.find(L"ghost_updater.exe") != std::wstring::npos) {
             CloseHandle(h);
             return false;
         }
@@ -327,12 +362,14 @@ GHOST_API bool InjectDllExW(DWORD pid, const wchar_t* dllPath, bool allowElevati
     // C-06: an ejected Ghost stays resident but deactivated; re-activate it
     // (it re-reads ghost_config.ini) instead of loading a second copy.
     if (ghostctl::IsDeactivated(pid)) {
-        return ghostctl::RequestStart(pid, 5000) == ghostctl::Result::Ok;
+        if (ghostctl::RequestStart(pid, 5000) == ghostctl::Result::Ok) return true;
+        return TryBrokerInjectW(pid, dllPath);
     }
 
     if (isWow64) {
         DWORD launcherExit = 1;
         if (RunLauncherInjector(pid, dllPath, true, false, &launcherExit) || loaded()) return true;
+        if (launcherExit == 2 && (TryBrokerInjectW(pid, dllPath) || loaded())) return true;
         if (allowElevation && !IsCurrentProcessElevated() && launcherExit == 2 && IsProcessAlive(pid)) {
             return RunLauncherInjector(pid, dllPath, true, true, &launcherExit) || loaded();
         }
@@ -341,9 +378,10 @@ GHOST_API bool InjectDllExW(DWORD pid, const wchar_t* dllPath, bool allowElevati
 
     DWORD directErr = 1;
     if (DirectInjectDllW(pid, dllPath, &directErr) || loaded()) return true;
-    // Only retry via launcher when the direct open hit access denied (not when the
+    // Only retry via broker / launcher when the direct open hit access denied (not when the
     // target already exited or LoadLibraryW failed inside the target).
     if (directErr != 2) return false;
+    if (TryBrokerInjectW(pid, dllPath) || loaded()) return true;
 
     DWORD launcherExit = 1;
     if (RunLauncherInjector(pid, dllPath, false, false, &launcherExit) || loaded()) return true;

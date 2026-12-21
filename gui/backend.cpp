@@ -3,6 +3,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shlobj.h>
+#include <wincrypt.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <cctype>
@@ -14,9 +16,12 @@
 
 #include "backend.h"
 #include "process_manager.h"
+#include "webview_host.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 // Use the same epoch for process creation and log receipt, including across midnight.
 static uint64_t FileTimeToUnixMs(ULONGLONG ticks) {
@@ -211,6 +216,78 @@ static std::string JoinRulesCsv(const std::vector<std::string>& list) {
     return out;
 }
 
+static std::string Base64EncodeRaw(const unsigned char* data, size_t len) {
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int b = ((unsigned int)data[i]) << 16;
+        if (i + 1 < len) b |= ((unsigned int)data[i + 1]) << 8;
+        if (i + 2 < len) b |= ((unsigned int)data[i + 2]);
+        out.push_back(kTbl[(b >> 18) & 0x3F]);
+        out.push_back(kTbl[(b >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(b >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[b & 0x3F] : '=');
+    }
+    return out;
+}
+
+static std::vector<unsigned char> Base64DecodeRaw(const std::string& in) {
+    std::vector<int> T(256, -1);
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; ++i) T[(unsigned char)kTbl[i]] = i;
+    std::vector<unsigned char> out;
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        if (T[c] == -1) continue;
+        val = (val << 6) + T[c];
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((unsigned char)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+static std::string DpapiEncryptPassword(const std::string& plain) {
+    if (plain.empty()) return "";
+    DATA_BLOB inBlob = {};
+    inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()));
+    inBlob.cbData = (DWORD)plain.size();
+    DATA_BLOB outBlob = {};
+    if (!CryptProtectData(&inBlob, L"GhostProxifierUpstreamPass", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+        return plain;
+    }
+    std::string encoded = "dpapi:v1:" + Base64EncodeRaw(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return encoded;
+}
+
+static std::string DpapiDecryptPassword(const std::string& stored, bool& outWasLegacyPlain) {
+    outWasLegacyPlain = false;
+    if (stored.empty()) return "";
+    const std::string prefix = "dpapi:v1:";
+    if (stored.rfind(prefix, 0) != 0) {
+        outWasLegacyPlain = true;
+        return stored;
+    }
+    std::vector<unsigned char> cipher = Base64DecodeRaw(stored.substr(prefix.size()));
+    if (cipher.empty()) return "";
+    DATA_BLOB inBlob = {};
+    inBlob.pbData = cipher.data();
+    inBlob.cbData = (DWORD)cipher.size();
+    DATA_BLOB outBlob = {};
+    if (!CryptUnprotectData(&inBlob, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+        return "";
+    }
+    std::string plain(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return plain;
+}
+
 // Type-safe accessors: json::value() throws when the stored type does not
     // match the default, which would abort the whole load on one bad field.
     auto JStr = [](const json& o, const char* k, const std::string& def) -> std::string {
@@ -240,6 +317,7 @@ static std::string JoinRulesCsv(const std::vector<std::string>& list) {
         m_dns.blockDoh = JBool(d, "blockDoh", true);
     }
 
+    bool sawLegacyPlainPass = false;
     m_upstreams.clear();
     if (cfg.contains("upstream") && cfg["upstream"].is_array()) {
         for (const auto& u : cfg["upstream"]) {
@@ -251,7 +329,11 @@ static std::string JoinRulesCsv(const std::vector<std::string>& list) {
             node.type = JStr(u, "type", "Mixed");
             node.addr = JStr(u, "addr", "127.0.0.1:7897");
             node.username = JStr(u, "username", "");
-            node.password = JStr(u, "password", "");
+            {
+                bool legacyPlain = false;
+                node.password = DpapiDecryptPassword(JStr(u, "password", ""), legacyPlain);
+                if (legacyPlain && !node.password.empty()) sawLegacyPlainPass = true;
+            }
             node.autoCheck = JBool(u, "autoCheck", false);
             node.active = JBool(u, "active", false);
             node.builtin = JBool(u, "builtin", false);
@@ -334,7 +416,7 @@ static std::string JoinRulesCsv(const std::vector<std::string>& list) {
         AppendLogLine(loadWarning);
     }
 
-    if (migratedFromLegacy || !hasUserCfg) {
+    if (migratedFromLegacy || !hasUserCfg || sawLegacyPlainPass) {
         SaveConfig();
     }
 }
@@ -359,7 +441,7 @@ void Backend::SaveConfig() {
                 {"type", u.type},
                 {"addr", u.addr},
                 {"username", u.username},
-                {"password", u.password},
+                {"password", DpapiEncryptPassword(u.password)},
                 {"autoCheck", u.autoCheck},
                 {"active", u.active},
                 {"builtin", u.builtin}
@@ -1652,9 +1734,16 @@ json Backend::BuildDashboardState(const std::vector<DWORD>& changed) {
     }
     m_terminalPids = std::move(aliveTerms);
 
+    ServiceStatusInfo svcInfo = QueryWatchdogServiceStatus();
+
     return {
         {"rev", rev},
         {"version", "1.0.0-gui"},
+        {"service", {
+            {"installed", svcInfo.installed},
+            {"running", svcInfo.running},
+            {"brokerConnected", svcInfo.brokerConnected}
+        }},
 #ifdef GHOST_ENABLE_OFFICIAL_IMPORT
         {"edition", "pro"},
         {"features", { {"officialImport", true} }},
@@ -2363,7 +2452,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
 
     if (method == "targets/checkRunning") {
         std::string path = params.value("path", "");
-        if (path.empty()) return { {"ok", true}, {"count", 0}, {"pids", json::array()} };
+        if (path.empty() || IsUwpTargetPath(path)) return { {"ok", true}, {"count", 0}, {"pids", json::array()} };
         const std::wstring targetKey = NormalizePathKeyUtf8(path);
         auto procs = EnumerateProcessesDetailed();
         json pids = json::array();
@@ -2772,6 +2861,221 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
 #else
         return { {"ok", false}, {"error", "当前为通用版，未编译官方配置导入模块"} };
 #endif
+    }
+
+    if (method == "service/status") {
+        ServiceStatusInfo info = QueryWatchdogServiceStatus();
+        return {
+            {"ok", true},
+            {"service", {
+                {"installed", info.installed},
+                {"running", info.running},
+                {"brokerConnected", info.brokerConnected}
+            }}
+        };
+    }
+
+    if (method == "service/install" || method == "service/uninstall") {
+        bool install = (method == "service/install");
+        std::string err;
+        bool ok = InstallOrUninstallWatchdogService(install, err);
+        if (ok) {
+            AppendLogLine(install ? "[Service] Installed & started GhostProxifier broker service"
+                                  : "[Service] Uninstalled GhostProxifier broker service");
+        }
+        return { {"ok", ok}, {"error", err}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "service/start" || method == "service/stop") {
+        bool start = (method == "service/start");
+        std::string err;
+        bool ok = StartOrStopWatchdogService(start, err);
+        return { {"ok", ok}, {"error", err}, {"state", BuildDashboardState()} };
+    }
+
+    if (method == "app/checkUpdate") {
+        auto winHttpGet = [](const std::wstring& url, std::string& outBody, std::string& outErr) -> bool {
+            URL_COMPONENTS uc = { sizeof(uc) };
+            wchar_t host[256] = {}, path[2048] = {};
+            uc.lpszHostName = host; uc.dwHostNameLength = 256;
+            uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+            if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
+                outErr = "Invalid update URL";
+                return false;
+            }
+            HINTERNET hSess = WinHttpOpen(L"GhostProxifier-Updater/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
+            if (!hSess) { outErr = "WinHttpOpen failed"; return false; }
+            DWORD to = 8000;
+            WinHttpSetTimeouts(hSess, to, to, to, to);
+            HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+            if (!hConn) { WinHttpCloseHandle(hSess); outErr = "无法连接 GitHub API"; return false; }
+            DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+            if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess); outErr = "WinHttpOpenRequest failed"; return false; }
+            WinHttpAddRequestHeaders(hReq, L"Accept: application/vnd.github+json\r\n", -1L, WINHTTP_ADDREQ_FLAG_ADD);
+            BOOL sent = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+                        WinHttpReceiveResponse(hReq, NULL);
+            DWORD status = 0, stSz = sizeof(status);
+            if (sent) WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &stSz, NULL);
+            if (!sent || status < 200 || status >= 300) {
+                WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess);
+                outErr = (status == 404) ? "仓库暂未发布 Release" : ("GitHub API 返回状态 " + std::to_string(status));
+                return false;
+            }
+            outBody.clear();
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                std::string chunk(avail, '\0');
+                DWORD read = 0;
+                if (WinHttpReadData(hReq, &chunk[0], avail, &read) && read > 0) {
+                    outBody.append(chunk.data(), read);
+                } else break;
+                if (outBody.size() > 2 * 1024 * 1024) break;
+            }
+            WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess);
+            return true;
+        };
+
+        std::string body, err;
+        if (!winHttpGet(L"https://api.github.com/repos/deepseek-io/ghost-proxifier/releases/latest", body, err)) {
+            return { {"ok", false}, {"error", err}, {"currentVersion", "1.0.0"} };
+        }
+        try {
+            json rel = json::parse(body);
+            std::string tag = rel.value("tag_name", "");
+            std::string relName = rel.value("name", tag);
+            std::string notes = rel.value("body", "");
+            auto parseVer = [](const std::string& v) {
+                std::vector<int> parts;
+                std::string cur;
+                for (char c : v) {
+                    if (c >= '0' && c <= '9') cur.push_back(c);
+                    else if (!cur.empty()) { parts.push_back(atoi(cur.c_str())); cur.clear(); }
+                }
+                if (!cur.empty()) parts.push_back(atoi(cur.c_str()));
+                while (parts.size() < 3) parts.push_back(0);
+                return parts;
+            };
+            auto curV = parseVer("1.0.0");
+            auto newV = parseVer(tag);
+            bool hasUpdate = (newV > curV);
+            std::string dlUrl, assetName;
+            uint64_t assetSize = 0;
+            if (rel.contains("assets") && rel["assets"].is_array()) {
+                for (const auto& a : rel["assets"]) {
+                    std::string aname = a.value("name", "");
+                    std::string url = a.value("browser_download_url", "");
+                    std::string low = ToLowerAscii(aname);
+                    if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".zip") == 0) {
+                        dlUrl = url;
+                        assetName = aname;
+                        assetSize = a.value("size", (uint64_t)0);
+                        if (low.find("standard") != std::string::npos || low.find("win64") != std::string::npos) break;
+                    }
+                }
+            }
+            return {
+                {"ok", true},
+                {"currentVersion", "1.0.0"},
+                {"latestVersion", tag},
+                {"releaseName", relName},
+                {"notes", notes},
+                {"hasUpdate", hasUpdate && !dlUrl.empty()},
+                {"downloadUrl", dlUrl},
+                {"assetName", assetName},
+                {"assetSize", assetSize}
+            };
+        } catch (...) {
+            return { {"ok", false}, {"error", "解析 GitHub Release 响应失败"} };
+        }
+    }
+
+    if (method == "app/applyUpdate") {
+        std::string dlUrl = params.value("downloadUrl", "");
+        if (dlUrl.rfind("https://", 0) != 0) {
+            return { {"ok", false}, {"error", "无效的更新下载地址"} };
+        }
+        std::wstring exeDir = GetExeDirectory();
+        std::wstring updaterSrc = exeDir + L"ghost_updater.exe";
+        if (GetFileAttributesW(updaterSrc.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return { {"ok", false}, {"error", "未找到 ghost_updater.exe"} };
+        }
+        wchar_t tmpDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmpDir);
+        std::wstring zipPath = std::wstring(tmpDir) + L"GhostUpdate_" + std::to_wstring(GetTickCount64()) + L".zip";
+        std::wstring updaterReloc = std::wstring(tmpDir) + L"ghost_updater_reloc_" + std::to_wstring(GetTickCount64()) + L".exe";
+
+        URL_COMPONENTS uc = { sizeof(uc) };
+        wchar_t host[256] = {}, path[2048] = {};
+        uc.lpszHostName = host; uc.dwHostNameLength = 256;
+        uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+        std::wstring wUrl = Utf8ToWide(dlUrl);
+        if (!WinHttpCrackUrl(wUrl.c_str(), 0, 0, &uc)) {
+            return { {"ok", false}, {"error", "更新地址格式错误"} };
+        }
+        HINTERNET hSess = WinHttpOpen(L"GhostProxifier-Updater/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
+        if (!hSess) return { {"ok", false}, {"error", "WinHttpOpen failed"} };
+        DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+        HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+        HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+        bool dlOk = false;
+        if (hReq && WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+            WinHttpReceiveResponse(hReq, NULL)) {
+            DWORD status = 0, stSz = sizeof(status);
+            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &stSz, NULL);
+            if (status >= 200 && status < 300) {
+                std::ofstream out(zipPath.c_str(), std::ios::binary | std::ios::trunc);
+                if (out.is_open()) {
+                    DWORD avail = 0;
+                    dlOk = true;
+                    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                        std::vector<char> buf(avail);
+                        DWORD read = 0;
+                        if (!WinHttpReadData(hReq, buf.data(), avail, &read) || read == 0) break;
+                        out.write(buf.data(), read);
+                        if (out.fail()) { dlOk = false; break; }
+                    }
+                    out.close();
+                }
+            }
+        }
+        if (hReq) WinHttpCloseHandle(hReq);
+        if (hConn) WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+
+        if (!dlOk) {
+            DeleteFileW(zipPath.c_str());
+            return { {"ok", false}, {"error", "下载更新压缩包失败"} };
+        }
+        if (!CopyFileW(updaterSrc.c_str(), updaterReloc.c_str(), FALSE)) {
+            DeleteFileW(zipPath.c_str());
+            return { {"ok", false}, {"error", "准备更新器失败"} };
+        }
+
+        wchar_t selfExe[MAX_PATH] = {};
+        GetModuleFileNameW(NULL, selfExe, MAX_PATH);
+        std::wstring targetDir = exeDir;
+        while (!targetDir.empty() && (targetDir.back() == L'\\' || targetDir.back() == L'/')) targetDir.pop_back();
+        std::wstring cmd = L"\"" + updaterReloc + L"\" --relocated --target-dir \"" + targetDir +
+                           L"\" --zip \"" + zipPath + L"\" --pid " + std::to_wstring(GetCurrentProcessId()) +
+                           L" --relaunch \"" + selfExe + L"\"";
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessW(updaterReloc.c_str(), cmdBuf.data(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            DeleteFileW(updaterReloc.c_str());
+            DeleteFileW(zipPath.c_str());
+            return { {"ok", false}, {"error", "启动更新器失败"} };
+        }
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+
+        if (m_mainHwnd) {
+            PostMessageW(m_mainHwnd, WM_APP_FORCE_EXIT, 0, 0);
+        }
+        return { {"ok", true} };
     }
 
     return { {"ok", false}, {"error", "Unknown RPC method: " + method} };

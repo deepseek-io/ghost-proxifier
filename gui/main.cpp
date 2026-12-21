@@ -163,6 +163,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    case WM_APP_FORCE_EXIT:
+        if (ctx) ctx->reallyQuit = true;
+        DestroyWindow(hwnd);
+        return 0;
+
     case WM_DROPFILES:
         if (ctx && ctx->webview) {
             HDROP hDrop = (HDROP)wParam;
