@@ -3,6 +3,7 @@
 #include <winsvc.h>
 #include <shellapi.h>
 
+#include <cwchar>
 #include <string>
 #include <vector>
 

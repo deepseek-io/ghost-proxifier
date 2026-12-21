@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -108,7 +109,7 @@ int DiscoverAppsFolder(const std::wstring& outPath) {
     std::vector<StoreItem> items;
 
     IShellItem* appsFolder = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, 0, NULL, IID_PPV_ARGS(&appsFolder))) && appsFolder) {
+    if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, NULL, IID_PPV_ARGS(&appsFolder))) && appsFolder) {
         IEnumShellItems* pEnum = nullptr;
         if (SUCCEEDED(appsFolder->BindToHandler(NULL, BHID_EnumItems, IID_PPV_ARGS(&pEnum))) && pEnum) {
             IShellItem* child = nullptr;

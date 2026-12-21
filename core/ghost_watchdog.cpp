@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cwchar>
 #include <string>
 #include <thread>
 #include <vector>

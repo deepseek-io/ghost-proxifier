@@ -306,6 +306,7 @@ void Backend::LoadConfig() {
         return (int)v;
     };
 
+    bool sawLegacyPlainPass = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -317,7 +318,6 @@ void Backend::LoadConfig() {
         m_dns.blockDoh = JBool(d, "blockDoh", true);
     }
 
-    bool sawLegacyPlainPass = false;
     m_upstreams.clear();
     if (cfg.contains("upstream") && cfg["upstream"].is_array()) {
         for (const auto& u : cfg["upstream"]) {

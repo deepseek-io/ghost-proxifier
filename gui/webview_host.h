@@ -15,7 +15,7 @@ struct ICoreWebView2Controller;
 struct ICoreWebView2;
 
 constexpr UINT WM_APP_WEBVIEW_DISPATCH = WM_APP + 101;
-constexpr UINT WM_APP_FORCE_EXIT       = WM_APP + 102;
+constexpr UINT WM_APP_FORCE_EXIT       = WM_APP + 103;
 
 class Backend;
 
