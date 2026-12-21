@@ -132,57 +132,7 @@ static std::wstring GetUserConfigPath() {
     return GetGuiUserDataDirectory() + L"config.json";
 }
 
-void Backend::LoadConfig() {
-    std::wstring userCfgPath = GetUserConfigPath();
-    std::wstring legacyCfgPath = GetExeDirectory() + L"config.json";
-    DWORD userAttr = GetFileAttributesW(userCfgPath.c_str());
-    bool hasUserCfg = (userAttr != INVALID_FILE_ATTRIBUTES && !(userAttr & FILE_ATTRIBUTE_DIRECTORY));
-    bool migratedFromLegacy = false;
-
-    std::wstring loadPath = userCfgPath;
-    if (!hasUserCfg) {
-        DWORD legAttr = GetFileAttributesW(legacyCfgPath.c_str());
-        if (legAttr != INVALID_FILE_ATTRIBUTES && !(legAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-            loadPath = legacyCfgPath;
-            migratedFromLegacy = true;
-        }
-    }
-
-    json cfg = json::object();
-    std::string loadWarning;
-    {
-        std::ifstream f(loadPath.c_str(), std::ios::binary);
-        if (f.is_open()) {
-            bool bad = false;
-            try {
-                cfg = json::parse(f);
-                if (!cfg.is_object()) bad = true;
-            } catch (const std::exception&) {
-                bad = true;
-            }
-            f.close();
-            if (bad) {
-                // G-05: never silently drop a corrupt config — the next SaveConfig
-                // would overwrite it. Keep a timestamped copy for the user.
-                cfg = json::object();
-                SYSTEMTIME st{};
-                GetLocalTime(&st);
-                wchar_t suffix[64] = {};
-                swprintf_s(suffix, L".bad-%04u%02u%02u-%02u%02u%02u",
-                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-                std::wstring backupPath = loadPath + suffix;
-                if (CopyFileW(loadPath.c_str(), backupPath.c_str(), FALSE)) {
-                    loadWarning = "[Config] config.json is corrupt and was reset to defaults; "
-                                  "original saved as " + WideToUtf8(backupPath);
-                } else {
-                    loadWarning = "[Config] config.json is corrupt and was reset to defaults; "
-                                  "backup failed (error " + std::to_string(GetLastError()) + ")";
-                }
-            }
-        }
-    }
-
-    static std::vector<std::string> ParseRuleArrayOrString(const json& o, const char* key) {
+static std::vector<std::string> ParseRuleArrayOrString(const json& o, const char* key) {
     std::vector<std::string> out;
     auto pushTrimmed = [&](std::string s) {
         while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
@@ -288,7 +238,57 @@ static std::string DpapiDecryptPassword(const std::string& stored, bool& outWasL
     return plain;
 }
 
-// Type-safe accessors: json::value() throws when the stored type does not
+void Backend::LoadConfig() {
+    std::wstring userCfgPath = GetUserConfigPath();
+    std::wstring legacyCfgPath = GetExeDirectory() + L"config.json";
+    DWORD userAttr = GetFileAttributesW(userCfgPath.c_str());
+    bool hasUserCfg = (userAttr != INVALID_FILE_ATTRIBUTES && !(userAttr & FILE_ATTRIBUTE_DIRECTORY));
+    bool migratedFromLegacy = false;
+
+    std::wstring loadPath = userCfgPath;
+    if (!hasUserCfg) {
+        DWORD legAttr = GetFileAttributesW(legacyCfgPath.c_str());
+        if (legAttr != INVALID_FILE_ATTRIBUTES && !(legAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+            loadPath = legacyCfgPath;
+            migratedFromLegacy = true;
+        }
+    }
+
+    json cfg = json::object();
+    std::string loadWarning;
+    {
+        std::ifstream f(loadPath.c_str(), std::ios::binary);
+        if (f.is_open()) {
+            bool bad = false;
+            try {
+                cfg = json::parse(f);
+                if (!cfg.is_object()) bad = true;
+            } catch (const std::exception&) {
+                bad = true;
+            }
+            f.close();
+            if (bad) {
+                // G-05: never silently drop a corrupt config — the next SaveConfig
+                // would overwrite it. Keep a timestamped copy for the user.
+                cfg = json::object();
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                wchar_t suffix[64] = {};
+                swprintf_s(suffix, L".bad-%04u%02u%02u-%02u%02u%02u",
+                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                std::wstring backupPath = loadPath + suffix;
+                if (CopyFileW(loadPath.c_str(), backupPath.c_str(), FALSE)) {
+                    loadWarning = "[Config] config.json is corrupt and was reset to defaults; "
+                                  "original saved as " + WideToUtf8(backupPath);
+                } else {
+                    loadWarning = "[Config] config.json is corrupt and was reset to defaults; "
+                                  "backup failed (error " + std::to_string(GetLastError()) + ")";
+                }
+            }
+        }
+    }
+
+    // Type-safe accessors: json::value() throws when the stored type does not
     // match the default, which would abort the whole load on one bad field.
     auto JStr = [](const json& o, const char* k, const std::string& def) -> std::string {
         auto it = o.find(k);

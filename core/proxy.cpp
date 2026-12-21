@@ -786,7 +786,8 @@ bool EnsureSocks5UdpAssociate(SOCKET s, sockaddr_storage& outRelay, int& outRela
         memcpy(&netPort, buf.data() + dlen, 2);
         auto* b4 = (sockaddr_in*)&bnd;
         b4->sin_family = AF_INET;
-        b4->sin_addr = (family == AF_INET) ? proxy4 : in_addr{ htonl(INADDR_LOOPBACK) };
+        if (family == AF_INET) b4->sin_addr = proxy4;
+        else b4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         b4->sin_port = netPort;
         bndLen = sizeof(sockaddr_in);
     } else {

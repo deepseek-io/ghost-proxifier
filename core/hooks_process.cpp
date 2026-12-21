@@ -359,7 +359,12 @@ static BOOL WINAPI hook_ShellExecuteExW(SHELLEXECUTEINFOW* pExecInfo) {
                 &si, &pi)) {
             InjectChildAndResume(&pi, 0);
             if (pExecInfo->fMask & SEE_MASK_WAITFORINPUTIDLE) {
-                WaitForInputIdle(pi.hProcess, 5000);
+                HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+                if (hUser32) {
+                    typedef DWORD(WINAPI* WaitForInputIdle_t)(HANDLE, DWORD);
+                    auto pWaitIdle = (WaitForInputIdle_t)GetProcAddress(hUser32, "WaitForInputIdle");
+                    if (pWaitIdle) pWaitIdle(pi.hProcess, 5000);
+                }
             }
             if (pExecInfo->fMask & SEE_MASK_NOCLOSEPROCESS) {
                 pExecInfo->hProcess = pi.hProcess;
