@@ -81,23 +81,8 @@ static bool IsSocks5Type(const std::string& t) {
     return _stricmp(t.c_str(), "SOCKS5") == 0;
 }
 
-// --- PerformSocks5Connect: RFC 1928 + RFC 1929 SOCKS5 handshake ---
-static bool PerformSocks5Connect(
-    SOCKET s,
-    const char* ip_str,
-    int port,
-    const std::string& domain,
-    const std::string& proxyIP,
-    int proxyPort,
-    const std::string& user,
-    const std::string& pass) {
-    const char* final_host = (!domain.empty()) ? domain.c_str() : ip_str;
+static bool PerformSocks5GreetingAndAuth(SOCKET s, const std::string& user, const std::string& pass) {
     bool hasAuth = (!user.empty() || !pass.empty());
-
-    NetLog("[Proxy] SOCKS5 Greeting: %s:%d (via %s:%d, auth=%s)",
-        final_host, port, proxyIP.c_str(), proxyPort, hasAuth ? "userpass" : "none");
-
-    // 1. Greeting
     char greet[4];
     int greetLen = 0;
     if (hasAuth) {
@@ -143,6 +128,26 @@ static bool PerformSocks5Connect(
         NetLog("[Proxy] SOCKS5 no acceptable auth method (method=0x%02X)", (unsigned)choice[1]);
         return false;
     }
+    return true;
+}
+
+// --- PerformSocks5Connect: RFC 1928 + RFC 1929 SOCKS5 handshake ---
+static bool PerformSocks5Connect(
+    SOCKET s,
+    const char* ip_str,
+    int port,
+    const std::string& domain,
+    const std::string& proxyIP,
+    int proxyPort,
+    const std::string& user,
+    const std::string& pass) {
+    const char* final_host = (!domain.empty()) ? domain.c_str() : ip_str;
+    bool hasAuth = (!user.empty() || !pass.empty());
+
+    NetLog("[Proxy] SOCKS5 Greeting: %s:%d (via %s:%d, auth=%s)",
+        final_host, port, proxyIP.c_str(), proxyPort, hasAuth ? "userpass" : "none");
+
+    if (!PerformSocks5GreetingAndAuth(s, user, pass)) return false;
 
     // 2. CONNECT request
     std::vector<char> req;
@@ -375,6 +380,7 @@ void ClearBlockedProxySocket(SOCKET s) {
 // Remove all Ghost state for a closing socket. Called from hook_closesocket
 // before the real closesocket so a reused handle value never inherits old state.
 void CloseProxySocketState(SOCKET s) {
+    CloseUdpAssoc(s);
     std::unique_lock<std::mutex> lock(g_ProxyStateMutex);
     g_QuicLoggedSockets.erase(s);
     auto it = g_ProxyConnStates.find(s);
@@ -626,4 +632,356 @@ void StartBackgroundHandshake(SOCKET s) {
         return;
     }
     CloseHandle(h);
+}
+
+// ============================================================================
+// SOCKS5 UDP Associate Engine (RFC 1928)
+// ============================================================================
+struct UdpAssocEntry {
+    SOCKET tcpCtrlSock = INVALID_SOCKET;
+    sockaddr_storage relayAddr{};
+    int relayLen = 0;
+    sockaddr_storage connectedPeer{};
+    int connectedPeerLen = 0;
+    bool hasConnectedPeer = false;
+};
+
+static std::unordered_map<SOCKET, std::shared_ptr<UdpAssocEntry>> g_UdpAssocs;
+static std::mutex g_UdpAssocMutex;
+
+static bool SockaddrsMatchHostPort(const sockaddr* a, const sockaddr* b) {
+    if (!a || !b || a->sa_family != b->sa_family) return false;
+    if (a->sa_family == AF_INET) {
+        auto* a4 = (const sockaddr_in*)a;
+        auto* b4 = (const sockaddr_in*)b;
+        return a4->sin_port == b4->sin_port && a4->sin_addr.s_addr == b4->sin_addr.s_addr;
+    }
+    if (a->sa_family == AF_INET6) {
+        auto* a6 = (const sockaddr_in6*)a;
+        auto* b6 = (const sockaddr_in6*)b;
+        return a6->sin6_port == b6->sin6_port &&
+               memcmp(&a6->sin6_addr, &b6->sin6_addr, sizeof(in6_addr)) == 0;
+    }
+    return false;
+}
+
+void CloseUdpAssoc(SOCKET s) {
+    SOCKET ctrl = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> lock(g_UdpAssocMutex);
+        auto it = g_UdpAssocs.find(s);
+        if (it != g_UdpAssocs.end()) {
+            ctrl = it->second->tcpCtrlSock;
+            g_UdpAssocs.erase(it);
+        }
+    }
+    if (ctrl != INVALID_SOCKET && real_closesocket) {
+        real_closesocket(ctrl);
+    }
+}
+
+bool EnsureSocks5UdpAssociate(SOCKET s, sockaddr_storage& outRelay, int& outRelayLen) {
+    {
+        std::lock_guard<std::mutex> lock(g_UdpAssocMutex);
+        auto it = g_UdpAssocs.find(s);
+        if (it != g_UdpAssocs.end() && it->second->relayLen > 0) {
+            outRelay = it->second->relayAddr;
+            outRelayLen = it->second->relayLen;
+            return true;
+        }
+    }
+
+    std::string proxyIP, user, pass;
+    int proxyPort = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_ConfigMutex);
+        proxyIP = g_Config.ProxyIP;
+        proxyPort = g_Config.ProxyPort;
+        user = g_Config.ProxyUser;
+        pass = g_Config.ProxyPass;
+    }
+    if (proxyIP.empty() || proxyPort <= 0) return false;
+
+    in6_addr proxy6 = {};
+    in_addr proxy4 = {};
+    int family = (inet_pton(AF_INET6, proxyIP.c_str(), &proxy6) == 1) ? AF_INET6 : AF_INET;
+    if (family == AF_INET && inet_pton(AF_INET, proxyIP.c_str(), &proxy4) != 1) {
+        return false;
+    }
+
+    SOCKET ctrl = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (ctrl == INVALID_SOCKET) return false;
+
+    sockaddr_storage proxyAddr = {};
+    int proxyLen = 0;
+    if (family == AF_INET) {
+        auto* p4 = (sockaddr_in*)&proxyAddr;
+        p4->sin_family = AF_INET;
+        p4->sin_addr = proxy4;
+        p4->sin_port = htons((u_short)proxyPort);
+        proxyLen = sizeof(sockaddr_in);
+    } else {
+        auto* p6 = (sockaddr_in6*)&proxyAddr;
+        p6->sin6_family = AF_INET6;
+        p6->sin6_addr = proxy6;
+        p6->sin6_port = htons((u_short)proxyPort);
+        proxyLen = sizeof(sockaddr_in6);
+    }
+
+    ScopedSocketIoTimeout ioTimeout(ctrl, kHandshakeIoTimeoutMs);
+    if (real_connect(ctrl, (const sockaddr*)&proxyAddr, proxyLen) != 0) {
+        NetLog("[UDP] Failed to connect SOCKS5 TCP control channel to %s:%d (%d)",
+               proxyIP.c_str(), proxyPort, WSAGetLastError());
+        real_closesocket(ctrl);
+        return false;
+    }
+
+    if (!PerformSocks5GreetingAndAuth(ctrl, user, pass)) {
+        real_closesocket(ctrl);
+        return false;
+    }
+
+    // CMD = 0x03 (UDP ASSOCIATE) with 0.0.0.0:0
+    char req[10] = { 0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
+    if (!SyncSend(ctrl, req, sizeof(req))) {
+        real_closesocket(ctrl);
+        return false;
+    }
+
+    unsigned char hdr[4] = {};
+    if (!SyncRecvExact(ctrl, (char*)hdr, 4) || hdr[0] != 0x05 || hdr[1] != 0x00) {
+        NetLog("[UDP] SOCKS5 UDP ASSOCIATE rejected (VER=%u, REP=%u)", (unsigned)hdr[0], (unsigned)hdr[1]);
+        real_closesocket(ctrl);
+        return false;
+    }
+
+    sockaddr_storage bnd = {};
+    int bndLen = 0;
+    if (hdr[3] == 0x01) {
+        unsigned char raw4[6] = {};
+        if (!SyncRecvExact(ctrl, (char*)raw4, 6)) { real_closesocket(ctrl); return false; }
+        auto* b4 = (sockaddr_in*)&bnd;
+        b4->sin_family = AF_INET;
+        memcpy(&b4->sin_addr, raw4, 4);
+        memcpy(&b4->sin_port, raw4 + 4, 2);
+        if (b4->sin_addr.s_addr == 0 && family == AF_INET) b4->sin_addr = proxy4;
+        bndLen = sizeof(sockaddr_in);
+    } else if (hdr[3] == 0x04) {
+        unsigned char raw6[18] = {};
+        if (!SyncRecvExact(ctrl, (char*)raw6, 18)) { real_closesocket(ctrl); return false; }
+        auto* b6 = (sockaddr_in6*)&bnd;
+        b6->sin6_family = AF_INET6;
+        memcpy(&b6->sin6_addr, raw6, 16);
+        memcpy(&b6->sin6_port, raw6 + 16, 2);
+        bool allZero = true;
+        for (int i = 0; i < 16; ++i) if (raw6[i] != 0) { allZero = false; break; }
+        if (allZero && family == AF_INET6) b6->sin6_addr = proxy6;
+        bndLen = sizeof(sockaddr_in6);
+    } else if (hdr[3] == 0x03) {
+        unsigned char dlen = 0;
+        if (!SyncRecvExact(ctrl, (char*)&dlen, 1)) { real_closesocket(ctrl); return false; }
+        std::vector<unsigned char> buf(dlen + 2);
+        if (!SyncRecvExact(ctrl, (char*)buf.data(), (int)buf.size())) { real_closesocket(ctrl); return false; }
+        unsigned short netPort = 0;
+        memcpy(&netPort, buf.data() + dlen, 2);
+        auto* b4 = (sockaddr_in*)&bnd;
+        b4->sin_family = AF_INET;
+        b4->sin_addr = (family == AF_INET) ? proxy4 : in_addr{ htonl(INADDR_LOOPBACK) };
+        b4->sin_port = netPort;
+        bndLen = sizeof(sockaddr_in);
+    } else {
+        real_closesocket(ctrl);
+        return false;
+    }
+
+    auto entry = std::make_shared<UdpAssocEntry>();
+    entry->tcpCtrlSock = ctrl;
+    entry->relayAddr = bnd;
+    entry->relayLen = bndLen;
+    {
+        std::lock_guard<std::mutex> lock(g_UdpAssocMutex);
+        auto it = g_UdpAssocs.find(s);
+        if (it != g_UdpAssocs.end()) {
+            // Concurrent associate succeeded first; reuse existing and drop ours.
+            outRelay = it->second->relayAddr;
+            outRelayLen = it->second->relayLen;
+            real_closesocket(ctrl);
+            return true;
+        }
+        g_UdpAssocs.emplace(s, entry);
+    }
+    outRelay = bnd;
+    outRelayLen = bndLen;
+    NetLog("[UDP] SOCKS5 UDP ASSOCIATE established on socket %llu", (unsigned long long)s);
+    return true;
+}
+
+bool RegisterUdpConnectedPeer(SOCKET s, const sockaddr* peer, int peerLen, const sockaddr_storage& relay, int relayLen) {
+    if (!peer || peerLen <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_UdpAssocMutex);
+    auto it = g_UdpAssocs.find(s);
+    if (it == g_UdpAssocs.end()) return false;
+    memset(&it->second->connectedPeer, 0, sizeof(sockaddr_storage));
+    memcpy(&it->second->connectedPeer, peer, (size_t)(std::min)(peerLen, (int)sizeof(sockaddr_storage)));
+    it->second->connectedPeerLen = peerLen;
+    it->second->relayAddr = relay;
+    it->second->relayLen = relayLen;
+    it->second->hasConnectedPeer = true;
+    return true;
+}
+
+bool GetUdpConnectedPeer(SOCKET s, sockaddr_storage& outPeer, int& outPeerLen, sockaddr_storage& outRelay, int& outRelayLen) {
+    std::lock_guard<std::mutex> lock(g_UdpAssocMutex);
+    auto it = g_UdpAssocs.find(s);
+    if (it == g_UdpAssocs.end() || !it->second->hasConnectedPeer) return false;
+    outPeer = it->second->connectedPeer;
+    outPeerLen = it->second->connectedPeerLen;
+    outRelay = it->second->relayAddr;
+    outRelayLen = it->second->relayLen;
+    return true;
+}
+
+bool WrapSocks5UdpPacket(const sockaddr* to, int tolen, const char* payload, int len, std::vector<char>& outPacket) {
+    if (!to || len < 0) return false;
+    outPacket.clear();
+    if (to->sa_family == AF_INET && tolen >= (int)sizeof(sockaddr_in)) {
+        const auto* p4 = (const sockaddr_in*)to;
+        outPacket.reserve(10 + len);
+        outPacket.push_back(0x00); outPacket.push_back(0x00); outPacket.push_back(0x00);
+        outPacket.push_back(0x01);
+        const char* addrBytes = (const char*)&p4->sin_addr;
+        const char* portBytes = (const char*)&p4->sin_port;
+        outPacket.insert(outPacket.end(), addrBytes, addrBytes + 4);
+        outPacket.insert(outPacket.end(), portBytes, portBytes + 2);
+    } else if (to->sa_family == AF_INET6 && tolen >= (int)sizeof(sockaddr_in6)) {
+        const auto* p6 = (const sockaddr_in6*)to;
+        outPacket.reserve(22 + len);
+        outPacket.push_back(0x00); outPacket.push_back(0x00); outPacket.push_back(0x00);
+        outPacket.push_back(0x04);
+        const char* addrBytes = (const char*)&p6->sin6_addr;
+        const char* portBytes = (const char*)&p6->sin6_port;
+        outPacket.insert(outPacket.end(), addrBytes, addrBytes + 16);
+        outPacket.insert(outPacket.end(), portBytes, portBytes + 2);
+    } else {
+        return false;
+    }
+    if (len > 0 && payload) {
+        outPacket.insert(outPacket.end(), payload, payload + len);
+    }
+    return true;
+}
+
+static bool ParseSocks5UdpHeader(const char* buf, int len, int& outHdrLen, sockaddr_storage& outSrc, int& outSrcLen) {
+    if (!buf || len < 10) return false;
+    if (buf[0] != 0x00 || buf[1] != 0x00 || buf[2] != 0x00) return false;
+    unsigned char atyp = (unsigned char)buf[3];
+    memset(&outSrc, 0, sizeof(outSrc));
+    if (atyp == 0x01) {
+        if (len < 10) return false;
+        auto* s4 = (sockaddr_in*)&outSrc;
+        s4->sin_family = AF_INET;
+        memcpy(&s4->sin_addr, buf + 4, 4);
+        memcpy(&s4->sin_port, buf + 8, 2);
+        outSrcLen = sizeof(sockaddr_in);
+        outHdrLen = 10;
+        return true;
+    }
+    if (atyp == 0x04) {
+        if (len < 22) return false;
+        auto* s6 = (sockaddr_in6*)&outSrc;
+        s6->sin6_family = AF_INET6;
+        memcpy(&s6->sin6_addr, buf + 4, 16);
+        memcpy(&s6->sin6_port, buf + 20, 2);
+        outSrcLen = sizeof(sockaddr_in6);
+        outHdrLen = 22;
+        return true;
+    }
+    if (atyp == 0x03) {
+        unsigned char dlen = (unsigned char)buf[4];
+        if (len < 7 + (int)dlen) return false;
+        auto* s4 = (sockaddr_in*)&outSrc;
+        s4->sin_family = AF_INET;
+        memcpy(&s4->sin_port, buf + 5 + dlen, 2);
+        outSrcLen = sizeof(sockaddr_in);
+        outHdrLen = 7 + (int)dlen;
+        return true;
+    }
+    return false;
+}
+
+static bool LookupRelayForSocket(SOCKET s, sockaddr_storage& outRelay, sockaddr_storage& outPeer, bool& outHasPeer) {
+    std::lock_guard<std::mutex> lock(g_UdpAssocMutex);
+    auto it = g_UdpAssocs.find(s);
+    if (it == g_UdpAssocs.end()) return false;
+    outRelay = it->second->relayAddr;
+    outPeer = it->second->connectedPeer;
+    outHasPeer = it->second->hasConnectedPeer;
+    return true;
+}
+
+bool UnwrapSocks5UdpPacketIfFromRelay(
+    SOCKET s, const sockaddr* from, int fromlen,
+    char* buf, int& inOutLen, sockaddr* outSrc, int* inOutFromLen) {
+    sockaddr_storage relay = {}, peer = {};
+    bool hasPeer = false;
+    if (!LookupRelayForSocket(s, relay, peer, hasPeer)) return false;
+    if (from && !SockaddrsMatchHostPort(from, (const sockaddr*)&relay)) return false;
+
+    int hdrLen = 0, srcLen = 0;
+    sockaddr_storage parsedSrc = {};
+    if (!ParseSocks5UdpHeader(buf, inOutLen, hdrLen, parsedSrc, srcLen)) return false;
+    int payloadLen = inOutLen - hdrLen;
+    if (payloadLen > 0) memmove(buf, buf + hdrLen, (size_t)payloadLen);
+    inOutLen = payloadLen;
+    if (outSrc && inOutFromLen && *inOutFromLen >= srcLen) {
+        memcpy(outSrc, &parsedSrc, (size_t)srcLen);
+        *inOutFromLen = srcLen;
+    }
+    g_recvBytes += (uint64_t)payloadLen;
+    return true;
+}
+
+bool UnwrapSocks5UdpWsaBufIfFromRelay(
+    SOCKET s, const sockaddr* from, int fromlen,
+    LPWSABUF lpBuffers, DWORD dwBufferCount, DWORD& inOutBytes,
+    sockaddr* outSrc, int* inOutFromLen) {
+    if (!lpBuffers || dwBufferCount == 0 || inOutBytes < 10) return false;
+    sockaddr_storage relay = {}, peer = {};
+    bool hasPeer = false;
+    if (!LookupRelayForSocket(s, relay, peer, hasPeer)) return false;
+    if (from && !SockaddrsMatchHostPort(from, (const sockaddr*)&relay)) return false;
+
+    // Flatten up to first header check across WSABUF segments cleanly.
+    std::vector<char> flat;
+    flat.reserve(inOutBytes);
+    DWORD rem = inOutBytes;
+    for (DWORD i = 0; i < dwBufferCount && rem > 0; ++i) {
+        DWORD take = (std::min)(rem, lpBuffers[i].len);
+        if (take > 0 && lpBuffers[i].buf) {
+            flat.insert(flat.end(), lpBuffers[i].buf, lpBuffers[i].buf + take);
+            rem -= take;
+        }
+    }
+    int hdrLen = 0, srcLen = 0;
+    sockaddr_storage parsedSrc = {};
+    if (!ParseSocks5UdpHeader(flat.data(), (int)flat.size(), hdrLen, parsedSrc, srcLen)) return false;
+
+    DWORD payloadLen = (DWORD)((int)flat.size() - hdrLen);
+    DWORD off = (DWORD)hdrLen;
+    for (DWORD i = 0; i < dwBufferCount && off < flat.size(); ++i) {
+        DWORD cap = lpBuffers[i].len;
+        DWORD avail = (DWORD)flat.size() - off;
+        DWORD put = (std::min)(cap, avail);
+        if (put > 0 && lpBuffers[i].buf) {
+            memcpy(lpBuffers[i].buf, flat.data() + off, put);
+            off += put;
+        }
+    }
+    inOutBytes = payloadLen;
+    if (outSrc && inOutFromLen && *inOutFromLen >= srcLen) {
+        memcpy(outSrc, &parsedSrc, (size_t)srcLen);
+        *inOutFromLen = srcLen;
+    }
+    g_recvBytes += (uint64_t)payloadLen;
+    return true;
 }

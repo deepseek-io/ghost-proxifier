@@ -109,13 +109,19 @@ static int GetSocketType(SOCKET s) {
     return type;
 }
 
-// --- Datagram connect handling: UDP can never go through the HTTP CONNECT tunnel ---
-enum class DgramConnectAction { PassThrough, Block, RedirectDns };
+// --- Datagram connect handling ---
+enum class DgramConnectAction { PassThrough, Block, RedirectDns, Socks5Udp };
+
+static bool IsSocks5UdpEnabledAndSupported() {
+    std::lock_guard<std::mutex> lock(g_ConfigMutex);
+    if (g_Config.UdpMode != "socks5_udp") return false;
+    return _stricmp(g_Config.ProxyType.c_str(), "SOCKS5") == 0 ||
+           _stricmp(g_Config.ProxyType.c_str(), "Mixed") == 0;
+}
 
 static DgramConnectAction ClassifyDatagramConnect(const sockaddr* name, int namelen, int port,
-    int dnsProxyPort, sockaddr_storage& redir, int& redirLen) {
-    // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP
-    if (port == 443) return DgramConnectAction::Block;
+    int dnsProxyPort, bool allowQuicBlock, bool allowSocks5Udp,
+    sockaddr_storage& redir, int& redirLen) {
     if (port == 53 && dnsProxyPort > 0) {
         memset(&redir, 0, sizeof(redir));
         if (name->sa_family == AF_INET && namelen >= (int)sizeof(sockaddr_in)) {
@@ -140,6 +146,9 @@ static DgramConnectAction ClassifyDatagramConnect(const sockaddr* name, int name
         }
         // Native IPv6 DNS: the local DNS proxy only listens on 127.0.0.1, leave it alone.
     }
+    if (allowSocks5Udp) return DgramConnectAction::Socks5Udp;
+    // Block QUIC (UDP 443) to force Chrome/Edge fallback to TCP
+    if (allowQuicBlock && port == 443) return DgramConnectAction::Block;
     return DgramConnectAction::PassThrough;
 }
 
@@ -378,9 +387,10 @@ BOOL PASCAL hook_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
             WSASetLastError(WSAECONNREFUSED);
             return FALSE;
         }
-        if (!is_local && (toProxy || nodeName == "Direct")) {
+        if (!is_local && (toProxy || ShouldRouteDirect(ip, domain))) {
             // Intentionally direct: record it so the I/O gate does not mistake
             // it for a pre-existing bypass connection.
+            if (!toProxy) NetLog("[Route] Direct ConnectEx: %s:%d | %s", ip, port, domain.c_str());
             RegisterDirectSocket(s);
             BOOL res = real_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLength, lpBytesSent, lpOverlapped);
             int err = WSAGetLastError();
@@ -480,17 +490,32 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
 
         int sockType = GetSocketType(s);
         if (sockType != SOCK_STREAM) {
-            // UDP and other non-stream sockets can never use the HTTP CONNECT tunnel.
-            if (sockType == SOCK_DGRAM) {
+            if (sockType == SOCK_DGRAM && !is_local) {
+                bool directRule = ShouldRouteDirect(ip, domain);
+                std::string udpMode;
+                { std::lock_guard<std::mutex> lock(g_ConfigMutex); udpMode = g_Config.UdpMode; }
+                bool allowQuicBlock = (!directRule && udpMode == "block_quic");
+                bool allowSocks5Udp = (!directRule && IsSocks5UdpEnabledAndSupported());
                 sockaddr_storage redir;
                 int redirLen = 0;
-                switch (ClassifyDatagramConnect(name, namelen, port, dnsProxyPort, redir, redirLen)) {
+                switch (ClassifyDatagramConnect(name, namelen, port,
+                            directRule ? 0 : dnsProxyPort, allowQuicBlock, allowSocks5Udp, redir, redirLen)) {
                 case DgramConnectAction::Block:
                     NetLog("[QUIC] Blocking UDP 443 WSAConnect to %s:%d to force TCP fallback", ip, port);
                     WSASetLastError(WSAENETUNREACH);
                     return SOCKET_ERROR;
                 case DgramConnectAction::RedirectDns:
                     return real_WSAConnect(s, (const sockaddr*)&redir, redirLen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+                case DgramConnectAction::Socks5Udp: {
+                    sockaddr_storage relay = {};
+                    int relayLen = 0;
+                    if (EnsureSocks5UdpAssociate(s, relay, relayLen) &&
+                        RegisterUdpConnectedPeer(s, name, namelen, relay, relayLen)) {
+                        NetLog("[UDP] WSAConnect via SOCKS5 UDP Associate: %s:%d", ip, port);
+                        return real_WSAConnect(s, (const sockaddr*)&relay, relayLen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+                    }
+                    break;
+                }
                 default:
                     break;
                 }
@@ -509,7 +534,8 @@ int WINAPI hook_WSAConnect(SOCKET s, const sockaddr* name, int namelen,
             WSASetLastError(WSAEISCONN);
             return SOCKET_ERROR;
         }
-        if (!is_local && (toProxy || nodeName == "Direct")) {
+        if (!is_local && (toProxy || ShouldRouteDirect(ip, domain))) {
+            if (!toProxy) NetLog("[Route] Direct WSAConnect: %s:%d | %s", ip, port, domain.c_str());
             RegisterDirectSocket(s);
             int res = real_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
             int err = WSAGetLastError();
@@ -609,17 +635,32 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
 
         int sockType = GetSocketType(s);
         if (sockType != SOCK_STREAM) {
-            // UDP and other non-stream sockets can never use the HTTP CONNECT tunnel.
-            if (sockType == SOCK_DGRAM) {
+            if (sockType == SOCK_DGRAM && !is_local) {
+                bool directRule = ShouldRouteDirect(ip, domain);
+                std::string udpMode;
+                { std::lock_guard<std::mutex> lock(g_ConfigMutex); udpMode = g_Config.UdpMode; }
+                bool allowQuicBlock = (!directRule && udpMode == "block_quic");
+                bool allowSocks5Udp = (!directRule && IsSocks5UdpEnabledAndSupported());
                 sockaddr_storage redir;
                 int redirLen = 0;
-                switch (ClassifyDatagramConnect(name, namelen, port, dnsProxyPort, redir, redirLen)) {
+                switch (ClassifyDatagramConnect(name, namelen, port,
+                            directRule ? 0 : dnsProxyPort, allowQuicBlock, allowSocks5Udp, redir, redirLen)) {
                 case DgramConnectAction::Block:
                     NetLog("[QUIC] Blocking UDP 443 to %s:%d to force TCP fallback", ip, port);
                     WSASetLastError(WSAENETUNREACH);
                     return SOCKET_ERROR;
                 case DgramConnectAction::RedirectDns:
                     return real_connect(s, (const sockaddr*)&redir, redirLen);
+                case DgramConnectAction::Socks5Udp: {
+                    sockaddr_storage relay = {};
+                    int relayLen = 0;
+                    if (EnsureSocks5UdpAssociate(s, relay, relayLen) &&
+                        RegisterUdpConnectedPeer(s, name, namelen, relay, relayLen)) {
+                        NetLog("[UDP] connect via SOCKS5 UDP Associate: %s:%d", ip, port);
+                        return real_connect(s, (const sockaddr*)&relay, relayLen);
+                    }
+                    break;
+                }
                 default:
                     break;
                 }
@@ -637,7 +678,8 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             WSASetLastError(WSAEISCONN);
             return SOCKET_ERROR;
         }
-        if (!is_local && (toProxy || nodeName == "Direct")) {
+        if (!is_local && (toProxy || ShouldRouteDirect(ip, domain))) {
+            if (!toProxy) NetLog("[Route] Direct connect: %s:%d | %s", ip, port, domain.c_str());
             RegisterDirectSocket(s);
             int res = real_connect(s, name, namelen);
             int err = WSAGetLastError();
@@ -689,6 +731,17 @@ int WINAPI hook_connect(SOCKET s, const sockaddr* name, int namelen) {
 // operation, so no completion notification is queued for rejected I/O.
 int WINAPI hook_send(SOCKET s, const char* buf, int len, int flags) {
     if (!g_Initialized) return real_send(s, buf, len, flags);
+    sockaddr_storage peer = {}, relay = {};
+    int peerLen = 0, relayLen = 0;
+    if (GetUdpConnectedPeer(s, peer, peerLen, relay, relayLen)) {
+        std::vector<char> wrapped;
+        if (WrapSocks5UdpPacket((const sockaddr*)&peer, peerLen, buf, len, wrapped)) {
+            int sent = real_send(s, wrapped.data(), (int)wrapped.size(), flags);
+            if (sent == SOCKET_ERROR) return SOCKET_ERROR;
+            g_sentBytes += (uint64_t)len;
+            return len;
+        }
+    }
     switch (GateSocketIo(s, "send")) {
     case SocketGate::Reject:  return SOCKET_ERROR;
     case SocketGate::Proxied: return ProxySend(s, buf, len, flags);
@@ -701,6 +754,27 @@ int WINAPI hook_WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
     LPWSAOVERLAPPED lpOverlapped,
     LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
     if (!g_Initialized) return real_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
+    sockaddr_storage peer = {}, relay = {};
+    int peerLen = 0, relayLen = 0;
+    if (GetUdpConnectedPeer(s, peer, peerLen, relay, relayLen) && lpBuffers && dwBufferCount > 0) {
+        std::vector<char> payload;
+        for (DWORD i = 0; i < dwBufferCount; ++i) {
+            if (lpBuffers[i].buf && lpBuffers[i].len > 0) {
+                payload.insert(payload.end(), lpBuffers[i].buf, lpBuffers[i].buf + lpBuffers[i].len);
+            }
+        }
+        std::vector<char> wrapped;
+        if (WrapSocks5UdpPacket((const sockaddr*)&peer, peerLen, payload.data(), (int)payload.size(), wrapped)) {
+            WSABUF wbuf{ (ULONG)wrapped.size(), wrapped.data() };
+            DWORD sent = 0;
+            int ret = real_WSASend(s, &wbuf, 1, &sent, dwFlags, lpOverlapped, lpCompletionRoutine);
+            if (ret == 0) {
+                if (lpNumberOfBytesSent) *lpNumberOfBytesSent = (DWORD)payload.size();
+                g_sentBytes += (uint64_t)payload.size();
+            }
+            return ret;
+        }
+    }
     switch (GateSocketIo(s, "WSASend")) {
     case SocketGate::Reject:  return SOCKET_ERROR;
     case SocketGate::Proxied: return ProxyWSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
@@ -710,6 +784,13 @@ int WINAPI hook_WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
 
 int WINAPI hook_recv(SOCKET s, char* buf, int len, int flags) {
     if (!g_Initialized) return real_recv(s, buf, len, flags);
+    sockaddr_storage peer = {}, relay = {};
+    int peerLen = 0, relayLen = 0;
+    if (GetUdpConnectedPeer(s, peer, peerLen, relay, relayLen)) {
+        int ret = real_recv(s, buf, len, flags);
+        if (ret > 0) UnwrapSocks5UdpPacketIfFromRelay(s, NULL, 0, buf, ret, NULL, NULL);
+        return ret;
+    }
     switch (GateSocketIo(s, "recv")) {
     case SocketGate::Reject:  return SOCKET_ERROR;
     case SocketGate::Proxied: return ProxyRecv(s, buf, len, flags);
@@ -719,6 +800,15 @@ int WINAPI hook_recv(SOCKET s, char* buf, int len, int flags) {
 
 int WINAPI hook_WSARecv(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount, LPDWORD lpNumberOfBytesRecvd, LPDWORD lpFlags, LPWSAOVERLAPPED lpOverlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
     if (!g_Initialized) return real_WSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
+    sockaddr_storage peer = {}, relay = {};
+    int peerLen = 0, relayLen = 0;
+    if (GetUdpConnectedPeer(s, peer, peerLen, relay, relayLen)) {
+        int ret = real_WSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
+        if (ret == 0 && lpNumberOfBytesRecvd && *lpNumberOfBytesRecvd > 0) {
+            UnwrapSocks5UdpWsaBufIfFromRelay(s, NULL, 0, lpBuffers, dwBufferCount, *lpNumberOfBytesRecvd, NULL, NULL);
+        }
+        return ret;
+    }
     switch (GateSocketIo(s, "WSARecv")) {
     case SocketGate::Reject:  return SOCKET_ERROR;
     case SocketGate::Proxied: return ProxyWSARecv(s, lpBuffers, dwBufferCount, lpNumberOfBytesRecvd, lpFlags, lpOverlapped, lpCompletionRoutine);
@@ -731,24 +821,43 @@ int WINAPI hook_sendto(SOCKET s, const char* buf, int len, int flags,
     if (!g_Initialized) return real_sendto(s, buf, len, flags, to, tolen);
     PerformLazyInitialization();
     int dnsProxyPort;
-    std::string dnsMode;
+    std::string dnsMode, udpMode;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
         dnsProxyPort = g_Config.DnsProxyPort;
         dnsMode = g_Config.DnsMode;
+        udpMode = g_Config.UdpMode;
     }
-    // C-17: QUIC is blocked in every DNS mode; DNS redirection only in dot mode.
     if (to && (to->sa_family == AF_INET || to->sa_family == AF_INET6) &&
-        GetSocketType(s) == SOCK_DGRAM) {
-        int target_port = (to->sa_family == AF_INET)
-            ? ntohs(((const sockaddr_in*)to)->sin_port)
-            : ntohs(((const sockaddr_in6*)to)->sin6_port);
+        !IsLoopbackSockaddr(to) && GetSocketType(s) == SOCK_DGRAM) {
+        char ip[INET6_ADDRSTRLEN] = {};
+        int target_port = 0;
+        std::string domain;
+        if (to->sa_family == AF_INET) {
+            const auto* t4 = (const sockaddr_in*)to;
+            target_port = ntohs(t4->sin_port);
+            inet_ntop(AF_INET, &t4->sin_addr, ip, sizeof(ip));
+            GetDomainByRealIp(t4->sin_addr.s_addr, domain);
+        } else {
+            const auto* t6 = (const sockaddr_in6*)to;
+            target_port = ntohs(t6->sin6_port);
+            if (IN6_IS_ADDR_V4MAPPED(&t6->sin6_addr)) {
+                in_addr a4; memcpy(&a4, (const char*)&t6->sin6_addr + 12, 4);
+                inet_ntop(AF_INET, &a4, ip, sizeof(ip));
+                GetDomainByRealIp(a4.s_addr, domain);
+            } else {
+                inet_ntop(AF_INET6, &t6->sin6_addr, ip, sizeof(ip));
+            }
+        }
+        bool directRule = ShouldRouteDirect(ip, domain);
+        bool allowQuicBlock = (!directRule && udpMode == "block_quic");
+        bool allowSocks5Udp = (!directRule && IsSocks5UdpEnabledAndSupported());
         sockaddr_storage redir;
         int redirLen = 0;
         switch (ClassifyDatagramConnect(to, tolen, target_port,
-                    (dnsMode == "dot") ? dnsProxyPort : 0, redir, redirLen)) {
+                    (!directRule && dnsMode == "dot") ? dnsProxyPort : 0,
+                    allowQuicBlock, allowSocks5Udp, redir, redirLen)) {
         case DgramConnectAction::Block: {
-            // Reject this datagram only; never close the app-owned handle here.
             bool firstLog = false;
             MarkQuicRejectedLogged(s, firstLog);
             if (firstLog) {
@@ -761,6 +870,19 @@ int WINAPI hook_sendto(SOCKET s, const char* buf, int len, int flags,
         case DgramConnectAction::RedirectDns:
             NetLog("[DNS] hook_sendto: Translated Family:%d to 127.0.0.1:%d", to->sa_family, dnsProxyPort);
             return real_sendto(s, buf, len, flags, (sockaddr*)&redir, redirLen);
+        case DgramConnectAction::Socks5Udp: {
+            sockaddr_storage relay = {};
+            int relayLen = 0;
+            std::vector<char> wrapped;
+            if (EnsureSocks5UdpAssociate(s, relay, relayLen) &&
+                WrapSocks5UdpPacket(to, tolen, buf, len, wrapped)) {
+                int sent = real_sendto(s, wrapped.data(), (int)wrapped.size(), flags, (const sockaddr*)&relay, relayLen);
+                if (sent == SOCKET_ERROR) return SOCKET_ERROR;
+                g_sentBytes += (uint64_t)len;
+                return len;
+            }
+            break;
+        }
         default:
             break;
         }
@@ -776,22 +898,42 @@ int WINAPI hook_WSASendTo(
     if (!g_Initialized) return real_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpTo, iTolen, lpOverlapped, lpCompletionRoutine);
     PerformLazyInitialization();
     int dnsProxyPort;
-    std::string dnsMode;
+    std::string dnsMode, udpMode;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
         dnsProxyPort = g_Config.DnsProxyPort;
         dnsMode = g_Config.DnsMode;
+        udpMode = g_Config.UdpMode;
     }
-    // C-17: same policy as hook_sendto, now covering AF_INET6 as well.
     if (lpTo && (lpTo->sa_family == AF_INET || lpTo->sa_family == AF_INET6) &&
-        GetSocketType(s) == SOCK_DGRAM) {
-        int target_port = (lpTo->sa_family == AF_INET)
-            ? ntohs(((const sockaddr_in*)lpTo)->sin_port)
-            : ntohs(((const sockaddr_in6*)lpTo)->sin6_port);
+        !IsLoopbackSockaddr(lpTo) && GetSocketType(s) == SOCK_DGRAM) {
+        char ip[INET6_ADDRSTRLEN] = {};
+        int target_port = 0;
+        std::string domain;
+        if (lpTo->sa_family == AF_INET) {
+            const auto* t4 = (const sockaddr_in*)lpTo;
+            target_port = ntohs(t4->sin_port);
+            inet_ntop(AF_INET, &t4->sin_addr, ip, sizeof(ip));
+            GetDomainByRealIp(t4->sin_addr.s_addr, domain);
+        } else {
+            const auto* t6 = (const sockaddr_in6*)lpTo;
+            target_port = ntohs(t6->sin6_port);
+            if (IN6_IS_ADDR_V4MAPPED(&t6->sin6_addr)) {
+                in_addr a4; memcpy(&a4, (const char*)&t6->sin6_addr + 12, 4);
+                inet_ntop(AF_INET, &a4, ip, sizeof(ip));
+                GetDomainByRealIp(a4.s_addr, domain);
+            } else {
+                inet_ntop(AF_INET6, &t6->sin6_addr, ip, sizeof(ip));
+            }
+        }
+        bool directRule = ShouldRouteDirect(ip, domain);
+        bool allowQuicBlock = (!directRule && udpMode == "block_quic");
+        bool allowSocks5Udp = (!directRule && IsSocks5UdpEnabledAndSupported());
         sockaddr_storage redir;
         int redirLen = 0;
         switch (ClassifyDatagramConnect(lpTo, iTolen, target_port,
-                    (dnsMode == "dot") ? dnsProxyPort : 0, redir, redirLen)) {
+                    (!directRule && dnsMode == "dot") ? dnsProxyPort : 0,
+                    allowQuicBlock, allowSocks5Udp, redir, redirLen)) {
         case DgramConnectAction::Block: {
             bool firstLog = false;
             MarkQuicRejectedLogged(s, firstLog);
@@ -807,6 +949,30 @@ int WINAPI hook_WSASendTo(
             return real_WSASendTo(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
                 dwFlags, (sockaddr*)&redir, redirLen, lpOverlapped,
                 lpCompletionRoutine);
+        case DgramConnectAction::Socks5Udp: {
+            sockaddr_storage relay = {};
+            int relayLen = 0;
+            if (lpBuffers && dwBufferCount > 0 && EnsureSocks5UdpAssociate(s, relay, relayLen)) {
+                std::vector<char> payload;
+                for (DWORD i = 0; i < dwBufferCount; ++i) {
+                    if (lpBuffers[i].buf && lpBuffers[i].len > 0) {
+                        payload.insert(payload.end(), lpBuffers[i].buf, lpBuffers[i].buf + lpBuffers[i].len);
+                    }
+                }
+                std::vector<char> wrapped;
+                if (WrapSocks5UdpPacket(lpTo, iTolen, payload.data(), (int)payload.size(), wrapped)) {
+                    WSABUF wbuf{ (ULONG)wrapped.size(), wrapped.data() };
+                    DWORD sent = 0;
+                    int ret = real_WSASendTo(s, &wbuf, 1, &sent, dwFlags, (const sockaddr*)&relay, relayLen, lpOverlapped, lpCompletionRoutine);
+                    if (ret == 0) {
+                        if (lpNumberOfBytesSent) *lpNumberOfBytesSent = (DWORD)payload.size();
+                        g_sentBytes += (uint64_t)payload.size();
+                    }
+                    return ret;
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -860,7 +1026,11 @@ int WINAPI hook_recvfrom(SOCKET s, char* buf, int len, int flags,
             NetLog("[DNS] hook_recvfrom: Translated 127.0.0.1:%d -> %s:%d (len: "
                 "%d) A_Records: [%s]",
                 dnsProxyPort, dnsIP.c_str(), dnsPort, ret, ips.c_str());
+            return ret;
         }
+    }
+    if (ret > 0) {
+        UnwrapSocks5UdpPacketIfFromRelay(s, from, fromlen ? *fromlen : 0, buf, ret, from, fromlen);
     }
     return ret;
 }
@@ -901,7 +1071,11 @@ int WINAPI hook_WSARecvFrom(
             NetLog("[DNS] hook_WSARecvFrom: Translated 127.0.0.1:%d -> %s:%d "
                 "(len: %d) A_Records: [%s]",
                 dnsProxyPort, dnsIP.c_str(), dnsPort, bytes, ips.c_str());
+            return ret;
         }
+    }
+    if (ret == 0 && lpNumberOfBytesRecvd && *lpNumberOfBytesRecvd > 0) {
+        UnwrapSocks5UdpWsaBufIfFromRelay(s, lpFrom, lpFromlen ? *lpFromlen : 0, lpBuffers, dwBufferCount, *lpNumberOfBytesRecvd, lpFrom, lpFromlen);
     }
     return ret;
 }

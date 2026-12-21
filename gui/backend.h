@@ -40,6 +40,11 @@ struct TargetApp {
     std::string dnsMode = "dot"; // "dot" | "system"
     bool syncHandshake = false;
     bool autoTree = true;
+    std::string udpMode = "block_quic"; // "block_quic" | "socks5_udp" | "direct"
+    std::vector<std::string> routeProcesses;
+    std::vector<std::string> directProcesses;
+    std::vector<std::string> routeDomains;
+    std::vector<std::string> directDomains;
 };
 
 struct CardGroup {
@@ -62,6 +67,7 @@ struct AppSettings {
     std::string logLevel = "info";
     bool minimizeToTray = true;
     bool strictDns = true;
+    bool onboardingDone = false;
 };
 
 struct ProcessLiveStats {
@@ -129,6 +135,7 @@ private:
     json BuildTargetsJson(const std::vector<RunningProcessItem>& running);
 
     void BuildLaunchConfig(const std::string& preferredNodeId, const std::string& dnsMode, bool syncHandshake, bool autoTree, const std::string& guid, ProxyLaunchConfig& outCfg) const;
+    void BuildLaunchConfigForTarget(const TargetApp& app, ProxyLaunchConfig& outCfg) const;
     UpstreamNode FindUpstreamSnapshot(const std::string& preferredNodeId) const;
     int TestSingleUpstream(const UpstreamNode& node, const std::string& checkUrl);
     void RunAutoChecksIfDue();
@@ -169,6 +176,20 @@ private:
         std::map<DWORD, ULONGLONG> knownPids;
     };
     std::vector<WatchedRoot> m_watchedRoots;
+
+    // 60s UpdateGuard post-exit watcher for auto-updating Electron/installer apps.
+    struct UpdateGuardEntry {
+        std::string targetId;
+        std::string targetName;
+        std::wstring targetPathKey;
+        std::wstring installDirPrefix;
+        std::wstring exeBaseName;
+        ULONGLONG armedFileTimeTicks = 0;
+        ULONGLONG expiresTickMs = 0;
+        std::set<DWORD> seenPids;
+    };
+    std::vector<UpdateGuardEntry> m_updateGuards;
+    std::map<std::string, ULONGLONG> m_manualStopUntilMs;
 
     uintptr_t m_statsSock = ~static_cast<uintptr_t>(0);
     uintptr_t m_logSock = ~static_cast<uintptr_t>(0);

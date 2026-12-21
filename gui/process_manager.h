@@ -37,6 +37,11 @@ struct ProxyLaunchConfig {
     int logPort = 0;
     int statsPort = 45002;
     std::string guid;
+    std::string udpMode = "block_quic"; // "block_quic" | "socks5_udp" | "direct"
+    std::string routeProcesses;
+    std::string directProcesses;
+    std::string routeDomains;
+    std::string directDomains;
 };
 
 struct ResolvedShortcut {

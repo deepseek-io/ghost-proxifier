@@ -26,6 +26,13 @@
   let pendingNewTargetPath = '';
   let editingUpstreamId = null;
   let taskProcesses = [];
+  let onboardingOpen = false;
+  let onboardingAutoChecked = false;
+  let obStep = 1;
+  let obProxies = [];
+  let obSelectedProxyAddr = '';
+  let obApps = [];
+  let obSelectedAppKeys = new Set();
 
   function showToast(msg, isError = false) {
     const el = document.getElementById('toast');
@@ -396,12 +403,60 @@
     const nodeSel = document.getElementById('detailNodeSelect');
     const dnsSel = document.getElementById('detailDnsSelect');
     const syncSel = document.getElementById('detailSyncSelect');
+    const udpSel = document.getElementById('detailUdpSelect');
 
     if (document.activeElement !== treeSel) treeSel.value = t.autoTree ? '1' : '0';
     if (document.activeElement !== dnsSel) dnsSel.value = t.dnsMode === 'system' ? 'system' : 'dot';
     if (document.activeElement !== syncSel) {
       syncSel.value = t.syncHandshake ? '1' : '0';
       syncSel.classList.toggle('neutral', !t.syncHandshake);
+    }
+    if (udpSel && document.activeElement !== udpSel) {
+      const um = (t.udpMode === 'socks5_udp' || t.udpMode === 'direct') ? t.udpMode : 'block_quic';
+      udpSel.value = um;
+      udpSel.classList.toggle('neutral', um === 'block_quic');
+    }
+
+    const routesWrap = document.getElementById('detailRouteGroups');
+    if (routesWrap) {
+      const routeSig = JSON.stringify([
+        t.id,
+        t.routeProcesses || [],
+        t.routeDomains || [],
+        t.directProcesses || [],
+        t.directDomains || [],
+        window.GhostI18n ? window.GhostI18n.getLang() : 'zh-CN'
+      ]);
+      if (routesWrap.dataset.lastSig !== routeSig &&
+          !routesWrap.contains(document.activeElement)) {
+        routesWrap.dataset.lastSig = routeSig;
+        const fields = [
+          { key: 'routeProcesses', ph: tr('route.phProc') },
+          { key: 'routeDomains', ph: tr('route.phDom') },
+          { key: 'directProcesses', ph: tr('route.phProc') },
+          { key: 'directDomains', ph: tr('route.phDom') }
+        ];
+        routesWrap.innerHTML = fields.map(f => {
+          const items = Array.isArray(t[f.key]) ? t[f.key] : [];
+          const tagsHtml = items.length > 0
+            ? `<div class="route-tags">${items.map((val, idx) => `
+                <span class="route-tag">${escapeHtml(val)}<button type="button" data-route-del="${f.key}" data-route-idx="${idx}" title="×">×</button></span>
+              `).join('')}</div>`
+            : '';
+          return `
+            <div class="route-box">
+              <div class="route-box-head">
+                <span>${escapeHtml(tr('route.' + f.key))} (${items.length})</span>
+              </div>
+              ${tagsHtml}
+              <div class="route-add-row">
+                <input type="text" class="route-add-input" data-route-input="${f.key}" placeholder="${escapeHtml(f.ph)}" />
+                <button type="button" class="btn ghost small-btn" data-route-add="${f.key}">${escapeHtml(tr('route.addBtn'))}</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
     }
 
     if (document.activeElement !== nodeSel) {
@@ -1007,6 +1062,7 @@
 
     document.getElementById('targetDnsSelect').value = existingTarget ? (existingTarget.dnsMode || 'dot') : 'dot';
     document.getElementById('targetSyncSelect').value = (existingTarget && existingTarget.syncHandshake) ? '1' : '0';
+    document.getElementById('targetUdpSelect').value = existingTarget ? (existingTarget.udpMode || 'block_quic') : 'block_quic';
     document.getElementById('targetTreeCheck').checked = existingTarget ? !!existingTarget.autoTree : true;
 
     document.getElementById('targetRunningWarn').classList.add('hidden');
@@ -1026,6 +1082,7 @@
       nodeId: document.getElementById('targetNodeSelect').value,
       dnsMode: document.getElementById('targetDnsSelect').value,
       syncHandshake: document.getElementById('targetSyncSelect').value === '1',
+      udpMode: document.getElementById('targetUdpSelect').value,
       autoTree: document.getElementById('targetTreeCheck').checked
     };
 
@@ -1183,7 +1240,8 @@
       '公共桌面': 'modal.disc.srcPubDesktop',
       '开始菜单': 'modal.disc.srcStart',
       '公共开始菜单': 'modal.disc.srcPubStart',
-      '本地安装': 'modal.disc.srcLocal'
+      '本地安装': 'modal.disc.srcLocal',
+      '注册表安装': 'modal.disc.srcReg'
     };
     return map[src] ? tr(map[src]) : src;
   }
@@ -1622,6 +1680,64 @@
     e.target.classList.toggle('neutral', !syncHandshake);
     updateSelectedTargetInline({ syncHandshake });
   });
+  document.getElementById('detailUdpSelect').addEventListener('change', e => {
+    const udpMode = e.target.value;
+    e.target.classList.toggle('neutral', udpMode === 'block_quic');
+    updateSelectedTargetInline({ udpMode });
+  });
+
+  async function addRouteRule(field, rawVal) {
+    if (!selectedTargetId) return;
+    const t = (appState?.targets || []).find(x => x.id === selectedTargetId);
+    if (!t) return;
+    const parts = String(rawVal || '').split(/[,;\n]/).map(s => s.trim()).filter(Boolean);
+    if (parts.length === 0) return;
+    const cur = Array.isArray(t[field]) ? [...t[field]] : [];
+    const seen = new Set(cur.map(v => v.toLowerCase()));
+    let changed = false;
+    for (const p of parts) {
+      if (!seen.has(p.toLowerCase())) {
+        cur.push(p);
+        seen.add(p.toLowerCase());
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    await updateSelectedTargetInline({ [field]: cur });
+  }
+
+  document.getElementById('detailRouteGroups').addEventListener('click', async e => {
+    const delBtn = e.target.closest('[data-route-del]');
+    if (delBtn && selectedTargetId) {
+      const field = delBtn.dataset.routeDel;
+      const idx = Number(delBtn.dataset.routeIdx);
+      const t = (appState?.targets || []).find(x => x.id === selectedTargetId);
+      if (!t || !Array.isArray(t[field])) return;
+      const next = t[field].filter((_, i) => i !== idx);
+      await updateSelectedTargetInline({ [field]: next });
+      return;
+    }
+    const addBtn = e.target.closest('[data-route-add]');
+    if (addBtn) {
+      const field = addBtn.dataset.routeAdd;
+      const inp = document.querySelector(`#detailRouteGroups [data-route-input="${field}"]`);
+      if (inp) {
+        const v = inp.value;
+        inp.value = '';
+        await addRouteRule(field, v);
+      }
+    }
+  });
+
+  document.getElementById('detailRouteGroups').addEventListener('keydown', async e => {
+    if (e.key !== 'Enter') return;
+    const inp = e.target.closest('[data-route-input]');
+    if (!inp) return;
+    e.preventDefault();
+    const v = inp.value;
+    inp.value = '';
+    await addRouteRule(inp.dataset.routeInput, v);
+  });
 
   // Target Modal
   document.getElementById('btnTargetCancel').addEventListener('click', closeTargetModal);
@@ -1728,6 +1844,40 @@
     `).join('');
   }
 
+  async function scanLocalProxiesFromPage() {
+    showToast(tr('up.scanningLocal'));
+    const res = await rpc('upstream/scanLocal');
+    if (!res.ok) {
+      showToast(res.error || tr('toast.opFail'), true);
+      return;
+    }
+    const items = res.items || [];
+    if (items.length === 0) {
+      showToast(tr('up.scanLocalNone'));
+      return;
+    }
+    // Add any newly discovered listening ports and test all nodes.
+    const existing = new Set((appState?.upstreams || []).map(u => String(u.addr || '').toLowerCase()));
+    let bestAddr = '';
+    if (typeof res.bestIndex === 'number' && res.bestIndex >= 0 && items[res.bestIndex]) {
+      bestAddr = items[res.bestIndex].addr;
+    }
+    for (const it of items) {
+      if (!existing.has(String(it.addr || '').toLowerCase())) {
+        await rpc('upstream/add', {
+          name: it.name,
+          addr: it.addr,
+          type: it.type || 'Mixed',
+          active: it.addr === bestAddr && !(appState?.activeUpstream && appState.activeUpstream.latencyMs >= 0)
+        });
+      }
+    }
+    const testRes = await rpc('upstream/testAll');
+    if (testRes.state) applyState(testRes.state);
+    showToast(tr('up.scanLocalFound', { n: items.length }));
+  }
+
+  document.getElementById('btnScanLocalProxy').addEventListener('click', scanLocalProxiesFromPage);
   document.getElementById('btnTestAllUpstreams').addEventListener('click', testAllUpstreams);
   document.getElementById('btnRunDiagTest').addEventListener('click', runDiagnosticsModal);
   document.getElementById('btnDiagClose').addEventListener('click', () => {
@@ -1881,6 +2031,191 @@
     }
   });
 
+  // ---- Onboarding Wizard ----
+  function renderObStepper() {
+    document.querySelectorAll('#obStepper .ob-step').forEach(el => {
+      const s = Number(el.dataset.obStep);
+      el.classList.toggle('active', s === obStep);
+      el.classList.toggle('done', s < obStep);
+    });
+    for (let i = 1; i <= 3; i++) {
+      document.getElementById(`obPane${i}`).classList.toggle('hidden', i !== obStep);
+    }
+    document.getElementById('obStepSubtitle').textContent = tr(`ob.step${obStep}Sub`);
+    document.getElementById('btnObPrev').classList.toggle('hidden', obStep === 1);
+    document.getElementById('btnObNext').classList.toggle('hidden', obStep === 3);
+    document.getElementById('btnObFinish').classList.toggle('hidden', obStep !== 3);
+  }
+
+  function renderObProxies() {
+    const el = document.getElementById('obProxyList');
+    if (!obProxies.length) {
+      el.innerHTML = `<div class="empty-box" style="padding:26px;">${escapeHtml(tr('ob.noProxy'))}</div>`;
+      return;
+    }
+    el.innerHTML = obProxies.map((p, idx) => {
+      const selected = p.addr === obSelectedProxyAddr;
+      const latBadge = p.latencyMs >= 0
+        ? `<span class="badge badge-green">${p.latencyMs}ms</span>`
+        : `<span class="badge badge-gray">${escapeHtml(tr('ob.portOpenUnreach'))}</span>`;
+      const recBadge = idx === 0 && p.latencyMs >= 0
+        ? `<span class="badge badge-green">${escapeHtml(tr('ob.recommended'))}</span>`
+        : '';
+      return `
+        <div class="ob-row ${selected ? 'selected' : ''}" data-ob-proxy="${escapeHtml(p.addr)}">
+          <div class="ob-row-left">
+            <input type="radio" name="obProxyPick" ${selected ? 'checked' : ''} />
+            <div class="ob-row-meta">
+              <div class="ob-row-title">${escapeHtml(p.name)} ${recBadge}</div>
+              <div class="ob-row-sub">${escapeHtml(p.type)} · ${escapeHtml(p.addr)}</div>
+            </div>
+          </div>
+          ${latBadge}
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderObApps() {
+    const q = (document.getElementById('obAppSearch').value || '').trim().toLowerCase();
+    const list = obApps.filter(a => {
+      if (a.alreadyAdded) return false;
+      if (!q) return true;
+      return String(a.name || '').toLowerCase().includes(q) || String(a.path || '').toLowerCase().includes(q);
+    }).slice(0, 120);
+    const el = document.getElementById('obAppList');
+    if (!list.length) {
+      el.innerHTML = `<div class="empty-box" style="padding:26px;">${escapeHtml(tr('ob.noApps'))}</div>`;
+      return;
+    }
+    el.innerHTML = list.map(a => {
+      const k = discoverKey(a);
+      const checked = obSelectedAppKeys.has(k);
+      return `
+        <div class="ob-row ${checked ? 'selected' : ''}" data-ob-app="${escapeHtml(k)}">
+          <div class="ob-row-left">
+            <input type="checkbox" ${checked ? 'checked' : ''} />
+            <div class="task-app-icon">${renderIconHtml(a.icon, a.name)}</div>
+            <div class="ob-row-meta">
+              <div class="ob-row-title">${escapeHtml(a.name)}</div>
+              <div class="ob-row-sub">${escapeHtml(trDiscoverSource(a.source))} · ${escapeHtml(a.path)}</div>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function scanObProxies() {
+    const el = document.getElementById('obProxyList');
+    el.innerHTML = `<div class="empty-box" style="padding:26px;">${escapeHtml(tr('ob.scanningProxy'))}</div>`;
+    const res = await rpc('upstream/scanLocal');
+    obProxies = (res.ok && Array.isArray(res.items)) ? res.items : [];
+    if (!obSelectedProxyAddr && obProxies.length > 0) {
+      const pick = (typeof res.bestIndex === 'number' && res.bestIndex >= 0 && obProxies[res.bestIndex])
+        ? obProxies[res.bestIndex] : obProxies[0];
+      obSelectedProxyAddr = pick.addr;
+    }
+    renderObProxies();
+  }
+
+  async function scanObApps() {
+    const el = document.getElementById('obAppList');
+    el.innerHTML = `<div class="empty-box" style="padding:26px;">${escapeHtml(tr('ob.scanningApps'))}</div>`;
+    const res = await rpc('targets/scanApps');
+    obApps = (res.ok && Array.isArray(res.items)) ? res.items : [];
+    renderObApps();
+  }
+
+  function openOnboardingModal() {
+    onboardingOpen = true;
+    obStep = 1;
+    obSelectedAppKeys.clear();
+    document.getElementById('obPrefLang').value = appState?.settings?.language || 'zh-CN';
+    document.getElementById('obPrefStrictDns').checked = appState?.settings?.strictDns !== false;
+    document.getElementById('obPrefTray').checked = appState?.settings?.minimizeToTray !== false;
+    document.getElementById('onboardingModalBackdrop').classList.remove('hidden');
+    renderObStepper();
+    scanObProxies();
+    scanObApps();
+  }
+
+  async function finishOnboarding(applySelections) {
+    const btn = document.getElementById('btnObFinish');
+    btn.disabled = true;
+    btn.textContent = tr('ob.applying');
+    try {
+      if (applySelections) {
+        if (obSelectedProxyAddr) {
+          const picked = obProxies.find(p => p.addr === obSelectedProxyAddr);
+          const existing = (appState?.upstreams || []).find(u => String(u.addr || '').toLowerCase() === obSelectedProxyAddr.toLowerCase());
+          if (existing) {
+            await rpc('upstream/use', { id: existing.id });
+          } else if (picked) {
+            await rpc('upstream/add', { name: picked.name, addr: picked.addr, type: picked.type || 'Mixed', active: true });
+          }
+        }
+        const chosenApps = obApps.filter(a => !a.alreadyAdded && obSelectedAppKeys.has(discoverKey(a)));
+        if (chosenApps.length > 0) {
+          await rpc('targets/addBatch', { items: chosenApps });
+        }
+        const lang = document.getElementById('obPrefLang').value;
+        const strictDns = document.getElementById('obPrefStrictDns').checked;
+        const minimizeToTray = document.getElementById('obPrefTray').checked;
+        const res = await rpc('settings/update', { language: lang, strictDns, minimizeToTray, onboardingDone: true });
+        if (res.state) applyState(res.state);
+        showToast(tr('ob.doneToast'));
+      } else {
+        const res = await rpc('settings/update', { onboardingDone: true });
+        if (res.state) applyState(res.state);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = tr('ob.finish');
+      onboardingOpen = false;
+      document.getElementById('onboardingModalBackdrop').classList.add('hidden');
+    }
+  }
+
+  document.getElementById('btnOpenOnboarding').addEventListener('click', openOnboardingModal);
+  document.getElementById('btnObRescanProxies').addEventListener('click', scanObProxies);
+  document.getElementById('btnObRescanApps').addEventListener('click', scanObApps);
+  document.getElementById('obAppSearch').addEventListener('input', renderObApps);
+  document.getElementById('btnObSelectAllApps').addEventListener('click', () => {
+    const q = (document.getElementById('obAppSearch').value || '').trim().toLowerCase();
+    const list = obApps.filter(a => !a.alreadyAdded && (!q || String(a.name || '').toLowerCase().includes(q) || String(a.path || '').toLowerCase().includes(q))).slice(0, 120);
+    const allSel = list.length > 0 && list.every(a => obSelectedAppKeys.has(discoverKey(a)));
+    list.forEach(a => {
+      const k = discoverKey(a);
+      if (allSel) obSelectedAppKeys.delete(k);
+      else obSelectedAppKeys.add(k);
+    });
+    renderObApps();
+  });
+  document.getElementById('obProxyList').addEventListener('click', e => {
+    const row = e.target.closest('[data-ob-proxy]');
+    if (!row) return;
+    obSelectedProxyAddr = row.dataset.obProxy;
+    renderObProxies();
+  });
+  document.getElementById('obAppList').addEventListener('click', e => {
+    const row = e.target.closest('[data-ob-app]');
+    if (!row) return;
+    const k = row.dataset.obApp;
+    if (obSelectedAppKeys.has(k)) obSelectedAppKeys.delete(k);
+    else obSelectedAppKeys.add(k);
+    renderObApps();
+  });
+  document.getElementById('btnObPrev').addEventListener('click', () => {
+    if (obStep > 1) { obStep--; renderObStepper(); }
+  });
+  document.getElementById('btnObNext').addEventListener('click', () => {
+    if (obStep < 3) { obStep++; renderObStepper(); }
+  });
+  document.getElementById('btnObFinish').addEventListener('click', () => finishOnboarding(true));
+  document.getElementById('btnObSkipFinish').addEventListener('click', () => finishOnboarding(false));
+  document.getElementById('btnObSkipTop').addEventListener('click', () => finishOnboarding(false));
+
   // Bridge listener
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener('message', event => {
@@ -1898,6 +2233,12 @@
         } else if (msg.event === 'filesDropped' && msg.data && msg.data.items && msg.data.items.length > 0) {
           switchPage('processes');
           openTargetModal(msg.data.items[0]);
+        } else if (msg.event === 'updateGuard' && msg.data) {
+          if (msg.data.kind === 'reattached') {
+            showToast(tr('ug.reattached', { name: msg.data.targetName || '', pid: msg.data.pid || '' }));
+          } else if (msg.data.kind === 'escaped') {
+            showToast(tr('ug.escaped', { name: msg.data.targetName || '' }), true);
+          }
         }
       }
     });
@@ -1905,6 +2246,14 @@
 
   // Initial load
   rpc('state/get').then(res => {
-    if (res.ok) applyState(res.data);
+    if (res.ok) {
+      applyState(res.data);
+      if (!onboardingAutoChecked && res.data && res.data.settings &&
+          res.data.settings.onboardingDone === false &&
+          Array.isArray(res.data.targets) && res.data.targets.length === 0) {
+        onboardingAutoChecked = true;
+        openOnboardingModal();
+      }
+    }
   }).catch(() => {});
 })();

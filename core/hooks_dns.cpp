@@ -80,12 +80,17 @@ INT WSAAPI hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA
     if (pNodeName && inet_addr(pNodeName) == INADDR_NONE) {
         //NetLog("[DNS-HOOK] getaddrinfo(%s) called, dnsMode=%s", pNodeName, g_Config.DnsMode.c_str());
     }
-    // If not a domain name (NULL or already an IP), pass through
-    if (!pNodeName || inet_addr(pNodeName) != INADDR_NONE) {
+    // If numeric-host-only validation is requested or input is NULL/IP, let
+    // the system resolver validate/convert without resolving DNS names.
+    if (!pNodeName || (pHints && (pHints->ai_flags & AI_NUMERICHOST)) ||
+        inet_addr(pNodeName) != INADDR_NONE) {
         return real_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
     }
     std::string domain = pNodeName;
     if (!domain.empty() && domain.back() == '.') domain.pop_back();
+    if (ShouldDnsBypassForDomain(domain)) {
+        return real_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
+    }
     std::string dnsMode;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
@@ -132,7 +137,7 @@ INT WSAAPI hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA
 INT WSAAPI hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRINFOW* pHints, PADDRINFOW* ppResult) {
     if (!g_Initialized) return real_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     PerformLazyInitialization();
-    if (!pNodeName) {
+    if (!pNodeName || (pHints && (pHints->ai_flags & AI_NUMERICHOST))) {
         return real_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     }
     char ascii_node[1024] = { 0 };
@@ -144,6 +149,9 @@ INT WSAAPI hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRIN
     }
     std::string domain = ascii_node;
     if (!domain.empty() && domain.back() == '.') domain.pop_back();
+    if (ShouldDnsBypassForDomain(domain)) {
+        return real_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
+    }
     std::string dnsMode;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
@@ -196,6 +204,9 @@ struct hostent* WSAAPI hook_gethostbyname(const char* name) {
     }
     std::string domain = name;
     if (!domain.empty() && domain.back() == '.') domain.pop_back();
+    if (ShouldDnsBypassForDomain(domain)) {
+        return real_gethostbyname(name);
+    }
     std::string dnsMode;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);
@@ -250,8 +261,8 @@ INT WSAAPI hook_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName, DWORD dwNameSp
                                    timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     PerformLazyInitialization();
 
-    // Pass through if no name or already an IP
-    if (!pName) {
+    // Pass through if no name, AI_NUMERICHOST, or already an IP
+    if (!pName || (pHints && (pHints->ai_flags & AI_NUMERICHOST))) {
         return real_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult,
                                    timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     }
@@ -266,6 +277,10 @@ INT WSAAPI hook_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName, DWORD dwNameSp
 
     std::string domain = ascii_node;
     if (!domain.empty() && domain.back() == '.') domain.pop_back();
+    if (ShouldDnsBypassForDomain(domain)) {
+        return real_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult,
+                                   timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
+    }
     std::string dnsMode;
     {
         std::lock_guard<std::mutex> lock(g_ConfigMutex);

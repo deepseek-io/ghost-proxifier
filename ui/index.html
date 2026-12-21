@@ -178,7 +178,18 @@
                     <option value="1" data-i18n="detail.syncOn">已开启</option>
                   </select>
                 </div>
+                <div class="detail-cfg-card">
+                  <span class="detail-cfg-label" data-i18n="detail.udp">UDP 策略</span>
+                  <select id="detailUdpSelect" class="detail-pill-select neutral">
+                    <option value="block_quic" data-i18n="detail.udpBlockQuic">阻断 QUIC</option>
+                    <option value="socks5_udp" data-i18n="detail.udpSocks5">SOCKS5 UDP</option>
+                    <option value="direct" data-i18n="detail.udpDirect">直连 UDP</option>
+                  </select>
+                </div>
               </div>
+
+              <div class="detail-sec-title" style="margin-top:12px;" data-i18n="detail.routesTitle">◈ 路由名单</div>
+              <div class="route-groups-list" id="detailRouteGroups"></div>
             </div>
 
             <div class="detail-kv hidden" id="detailKvReadonly">
@@ -273,6 +284,7 @@
           <div class="header-col-right">
             <div class="header-actions">
               <button class="btn ghost" id="btnUpImportOfficial" data-i18n="up.importShort" data-i18n-title="home.importBtnTitle" title="从本机 %LOCALAPPDATA%\GhostProxifier 导入官方版代理节点与托管 exe">↓ 导入官方</button>
+              <button class="btn ghost" id="btnScanLocalProxy" data-i18n="up.scanLocal">扫描本机端口</button>
               <button class="btn ghost" id="btnTestAllUpstreams" data-i18n="up.testAll">⚡ 检测全部延迟</button>
               <button class="btn primary" id="btnAddUpstream" data-i18n="up.addNode">+ 添加节点</button>
             </div>
@@ -424,6 +436,13 @@
               <option value="zh-CN">简体中文</option>
               <option value="en">English</option>
             </select>
+          </div>
+          <div class="setting-card">
+            <div class="setting-info">
+              <div class="setting-title" data-i18n="set.wizardTitle">首次引导向导</div>
+              <div class="setting-desc" data-i18n="set.wizardDesc">重新扫描本机代理端口、发现本地安装软件并快速配置偏好</div>
+            </div>
+            <button class="btn ghost" id="btnOpenOnboarding" data-i18n="set.wizardBtn">打开向导</button>
           </div>
 
           <div class="setting-group-title" data-i18n="set.grpLeak">泄漏防护</div>
@@ -660,6 +679,14 @@
           <option value="1" data-i18n="modal.target.syncOn">开启 (Sync)</option>
         </select>
       </div>
+      <div class="form-field">
+        <label data-i18n="modal.target.udp">UDP 与 QUIC 策略</label>
+        <select id="targetUdpSelect" class="input full">
+          <option value="block_quic" data-i18n="modal.target.udpBlockQuic">阻断 UDP/443 QUIC 强制回退 TCP（推荐浏览器）</option>
+          <option value="socks5_udp" data-i18n="modal.target.udpSocks5">通过 SOCKS5 UDP Associate 转发</option>
+          <option value="direct" data-i18n="modal.target.udpDirect">直连放行 UDP（不阻断 QUIC）</option>
+        </select>
+      </div>
       <label class="checkbox-row">
         <input type="checkbox" id="targetTreeCheck" checked />
         <span data-i18n="modal.target.tree">自动追踪并注入后续派生的子进程（适合浏览器、IDE 等多进程应用）</span>
@@ -720,6 +747,7 @@
           <option value="开始菜单" data-i18n="modal.disc.srcStart">开始菜单</option>
           <option value="公共开始菜单" data-i18n="modal.disc.srcPubStart">公共开始菜单</option>
           <option value="本地安装" data-i18n="modal.disc.srcLocal">本地安装</option>
+          <option value="注册表安装" data-i18n="modal.disc.srcReg">系统安装</option>
         </select>
         <label class="checkbox-row" style="margin: 0;">
           <input type="checkbox" id="discoverHideAdded" checked />
@@ -805,6 +833,91 @@
         <div class="inline-form">
           <button class="btn ghost" id="btnUpCancel" data-i18n="common.cancel">取消</button>
           <button class="btn primary" id="btnUpSave" data-i18n="common.save">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: 首次引导向导 -->
+  <div class="modal-backdrop hidden" id="onboardingModalBackdrop">
+    <div class="modal modal-wide onboarding-modal">
+      <div class="modal-head-row">
+        <div>
+          <h2 data-i18n="ob.title">欢迎使用 Ghost Proxifier</h2>
+          <p class="subtitle" id="obStepSubtitle" style="margin-top:2px;"></p>
+        </div>
+        <button class="modal-close-x" id="btnObSkipTop" data-i18n-title="ob.skip" title="跳过引导">✕</button>
+      </div>
+
+      <div class="ob-stepper" id="obStepper">
+        <div class="ob-step active" data-ob-step="1"><span class="ob-num">1</span><span data-i18n="ob.step1">代理端口扫描</span></div>
+        <div class="ob-step" data-ob-step="2"><span class="ob-num">2</span><span data-i18n="ob.step2">导入常用应用</span></div>
+        <div class="ob-step" data-ob-step="3"><span class="ob-num">3</span><span data-i18n="ob.step3">偏好设置</span></div>
+      </div>
+
+      <div class="ob-body">
+        <!-- Step 1: 扫描本机代理 -->
+        <div class="ob-pane" id="obPane1">
+          <div class="ob-pane-toolbar">
+            <span class="muted small" data-i18n="ob.step1Hint">自动检测本机常见代理端口（Clash / v2rayN / NekoBox 等）并测速</span>
+            <button class="btn ghost small-btn" id="btnObRescanProxies" data-i18n="ob.rescan">重新探测</button>
+          </div>
+          <div class="ob-list-wrap" id="obProxyList"></div>
+        </div>
+
+        <!-- Step 2: 导入本地应用 -->
+        <div class="ob-pane hidden" id="obPane2">
+          <div class="ob-pane-toolbar">
+            <input type="text" id="obAppSearch" class="input" style="flex:1;" data-i18n-ph="modal.disc.searchPh" placeholder="搜索应用名称或路径..." />
+            <button class="btn ghost small-btn" id="btnObRescanApps" data-i18n="ob.rescan">重新探测</button>
+            <button class="btn ghost small-btn" id="btnObSelectAllApps" data-i18n="modal.disc.selectAll">全选当前</button>
+          </div>
+          <div class="ob-list-wrap" id="obAppList"></div>
+        </div>
+
+        <!-- Step 3: 语言与安全偏好 -->
+        <div class="ob-pane hidden" id="obPane3">
+          <div class="ob-prefs-stack">
+            <div class="setting-card">
+              <div class="setting-info">
+                <div class="setting-title" data-i18n="set.langTitle">界面语言</div>
+                <div class="setting-desc" data-i18n="set.langDesc">切换客户端界面显示语言</div>
+              </div>
+              <select id="obPrefLang" class="input" style="width:150px;">
+                <option value="zh-CN">简体中文</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div class="setting-card">
+              <div class="setting-info">
+                <div class="setting-title" data-i18n="set.strictTitle">严格模式（隧道防泄漏 DNS）</div>
+                <div class="setting-desc" data-i18n="set.strictDesc">代理 DNS 解析启用时强制走隧道，不回退明文</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="obPrefStrictDns" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-card">
+              <div class="setting-info">
+                <div class="setting-title" data-i18n="set.trayTitle">关闭窗口时最小化到系统托盘</div>
+                <div class="setting-desc" data-i18n="set.trayDesc">保持后台子进程追踪与 UpdateGuard 防逃逸不断线</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="obPrefTray" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-actions modal-actions-split" style="margin-top:16px;">
+        <button class="btn ghost" id="btnObSkipFinish" data-i18n="ob.skipFinish">跳过并结束</button>
+        <div class="inline-form">
+          <button class="btn ghost hidden" id="btnObPrev" data-i18n="ob.prev">上一步</button>
+          <button class="btn primary" id="btnObNext" data-i18n="ob.next">下一步</button>
+          <button class="btn primary hidden" id="btnObFinish" data-i18n="ob.finish">完成并应用</button>
         </div>
       </div>
     </div>

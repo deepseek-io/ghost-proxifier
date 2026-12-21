@@ -177,7 +177,41 @@ void Backend::LoadConfig() {
         }
     }
 
-    // Type-safe accessors: json::value() throws when the stored type does not
+    static std::vector<std::string> ParseRuleArrayOrString(const json& o, const char* key) {
+    std::vector<std::string> out;
+    auto pushTrimmed = [&](std::string s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        if (!s.empty()) out.push_back(std::move(s));
+    };
+    auto it = o.find(key);
+    if (it == o.end()) return out;
+    if (it->is_array()) {
+        for (const auto& el : *it) {
+            if (el.is_string()) pushTrimmed(el.get<std::string>());
+        }
+    } else if (it->is_string()) {
+        std::string raw = it->get<std::string>();
+        std::string cur;
+        for (char ch : raw) {
+            if (ch == ',' || ch == ';' || ch == '\n' || ch == '\r') { pushTrimmed(cur); cur.clear(); }
+            else cur.push_back(ch);
+        }
+        pushTrimmed(cur);
+    }
+    return out;
+}
+
+static std::string JoinRulesCsv(const std::vector<std::string>& list) {
+    std::string out;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += list[i];
+    }
+    return out;
+}
+
+// Type-safe accessors: json::value() throws when the stored type does not
     // match the default, which would abort the whole load on one bad field.
     auto JStr = [](const json& o, const char* k, const std::string& def) -> std::string {
         auto it = o.find(k);
@@ -240,6 +274,14 @@ void Backend::LoadConfig() {
             app.dnsMode = JStr(t, "dnsMode", "dot");
             app.syncHandshake = JBool(t, "syncHandshake", false);
             app.autoTree = JBool(t, "autoTree", true);
+            {
+                std::string um = ToLowerAscii(JStr(t, "udpMode", "block_quic"));
+                app.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
+            }
+            app.routeProcesses = ParseRuleArrayOrString(t, "routeProcesses");
+            app.directProcesses = ParseRuleArrayOrString(t, "directProcesses");
+            app.routeDomains = ParseRuleArrayOrString(t, "routeDomains");
+            app.directDomains = ParseRuleArrayOrString(t, "directDomains");
             if (!app.path.empty()) {
                 if (app.name.empty()) {
                     app.name = WideToUtf8(GetFileNameFromPath(Utf8ToWide(app.path)));
@@ -277,6 +319,14 @@ void Backend::LoadConfig() {
         m_settings.logLevel = JStr(s, "logLevel", "info");
         m_settings.minimizeToTray = JBool(s, "minimizeToTray", true);
         m_settings.strictDns = JBool(s, "strictDns", true);
+        if (s.contains("onboardingDone")) {
+            m_settings.onboardingDone = JBool(s, "onboardingDone", false);
+        } else if (hasUserCfg && (!m_targets.empty() || cfg.contains("upstream"))) {
+            // Existing users upgrading keep onboarding suppressed unless re-opened manually.
+            m_settings.onboardingDone = true;
+        }
+    } else if (hasUserCfg && !m_targets.empty()) {
+        m_settings.onboardingDone = true;
     }
     }
 
@@ -327,7 +377,12 @@ void Backend::SaveConfig() {
                 {"nodeId", t.nodeId},
                 {"dnsMode", t.dnsMode},
                 {"syncHandshake", t.syncHandshake},
-                {"autoTree", t.autoTree}
+                {"autoTree", t.autoTree},
+                {"udpMode", t.udpMode},
+                {"routeProcesses", t.routeProcesses},
+                {"directProcesses", t.directProcesses},
+                {"routeDomains", t.routeDomains},
+                {"directDomains", t.directDomains}
             });
         }
         cfg["targets"] = std::move(tgtArr);
@@ -348,7 +403,8 @@ void Backend::SaveConfig() {
             {"checkIntervalSec", m_settings.checkIntervalSec},
             {"logLevel", m_settings.logLevel},
             {"minimizeToTray", m_settings.minimizeToTray},
-            {"strictDns", m_settings.strictDns}
+            {"strictDns", m_settings.strictDns},
+            {"onboardingDone", m_settings.onboardingDone}
         };
     }
 
@@ -654,6 +710,43 @@ void Backend::TelemetryLoop() {
     }
 }
 
+static std::wstring ComputeDedicatedInstallPrefix(const std::wstring& pathKey) {
+    size_t slash = pathKey.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash <= 3) return L"";
+    std::wstring dir = pathKey.substr(0, slash + 1);
+    const wchar_t* kGenericDirs[] = {
+        L"\\windows\\", L"\\system32\\", L"\\syswow64\\",
+        L"\\desktop\\", L"\\downloads\\"
+    };
+    for (const wchar_t* g : kGenericDirs) {
+        if (dir.find(g) != std::wstring::npos) return L"";
+    }
+    if (dir.rfind(L":\\program files\\", 1) != std::wstring::npos && dir.size() <= 20) return L"";
+    if (dir.rfind(L":\\program files (x86)\\", 1) != std::wstring::npos && dir.size() <= 26) return L"";
+    return dir;
+}
+
+static bool IsUpdateGuardNoiseProcess(const std::wstring& imageName) {
+    std::wstring lower = imageName;
+    if (!lower.empty()) CharLowerBuffW(&lower[0], (DWORD)lower.size());
+    const wchar_t* kNoise[] = {
+        L"crashpad", L"crashreporter", L"createdump", L"werfault", L"conhost", L"dllhost"
+    };
+    for (const wchar_t* k : kNoise) {
+        if (lower.find(k) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static ULONGLONG CurrentFileTimeTicks() {
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui = {};
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    return ui.QuadPart;
+}
+
 void Backend::WatcherLoop() {
     while (m_running) {
         Sleep(500);
@@ -666,6 +759,8 @@ void Backend::WatcherLoop() {
         };
         std::vector<RootCheck> checks;
         std::vector<std::pair<DWORD, std::string>> droppedRoots;
+        bool hasGuards = false;
+        ULONGLONG nowMs = GetTickCount64();
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             for (auto it = m_watchedRoots.begin(); it != m_watchedRoots.end();) {
@@ -681,12 +776,20 @@ void Backend::WatcherLoop() {
                 checks.push_back({ it->rootPid, *found });
                 ++it;
             }
+            for (auto git = m_updateGuards.begin(); git != m_updateGuards.end();) {
+                if (nowMs >= git->expiresTickMs) {
+                    git = m_updateGuards.erase(git);
+                } else {
+                    ++git;
+                }
+            }
+            hasGuards = !m_updateGuards.empty();
         }
         for (const auto& dropped : droppedRoots) {
             AppendLogLine("[Watch] Stopped tracking PID " + std::to_string(dropped.first) +
                 " for " + dropped.second + " (smart tracking disabled)");
         }
-        if (checks.empty()) continue;
+        if (checks.empty() && !hasGuards) continue;
 
         for (const auto& item : checks) {
             DWORD rootPid = item.rootPid;
@@ -694,15 +797,45 @@ void Backend::WatcherLoop() {
             bool rootAlive = h && WaitForSingleObject(h, 0) != WAIT_OBJECT_0;
             if (h) CloseHandle(h);
             if (!rootAlive) {
+                bool armedGuard = false;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_watchedRoots.erase(
                         std::remove_if(m_watchedRoots.begin(), m_watchedRoots.end(),
                             [rootPid](const WatchedRoot& r) { return r.rootPid == rootPid; }),
                         m_watchedRoots.end());
+
+                    bool stillWatched = false;
+                    for (const auto& w : m_watchedRoots) {
+                        if (w.targetId == item.target.id) { stillWatched = true; break; }
+                    }
+                    auto stopIt = m_manualStopUntilMs.find(item.target.id);
+                    bool manualStopped = (stopIt != m_manualStopUntilMs.end() && nowMs < stopIt->second);
+                    if (!stillWatched && !manualStopped) {
+                        m_updateGuards.erase(
+                            std::remove_if(m_updateGuards.begin(), m_updateGuards.end(),
+                                [&](const UpdateGuardEntry& g) { return g.targetId == item.target.id; }),
+                            m_updateGuards.end());
+                        std::wstring pathKey = NormalizePathKeyUtf8(item.target.path);
+                        if (!pathKey.empty()) {
+                            UpdateGuardEntry g;
+                            g.targetId = item.target.id;
+                            g.targetName = item.target.name;
+                            g.targetPathKey = pathKey;
+                            g.installDirPrefix = ComputeDedicatedInstallPrefix(pathKey);
+                            g.exeBaseName = GetFileNameFromPath(pathKey);
+                            g.armedFileTimeTicks = CurrentFileTimeTicks();
+                            g.expiresTickMs = nowMs + 60000ULL;
+                            m_updateGuards.push_back(std::move(g));
+                            armedGuard = true;
+                        }
+                    }
                 }
                 AppendLogLine("[Watch] Root PID " + std::to_string(rootPid) +
                     " exited; stopped tracking for " + item.target.name);
+                if (armedGuard) {
+                    AppendLogLine("[UpdateGuard] Armed 60s post-exit watch for " + item.target.name);
+                }
                 continue;
             }
 
@@ -743,9 +876,7 @@ void Backend::WatcherLoop() {
 
             if (toInject.empty()) continue;
             ProxyLaunchConfig lcfg;
-            BuildLaunchConfig(item.target.nodeId, item.target.dnsMode,
-                item.target.syncHandshake, item.target.autoTree,
-                item.target.id, lcfg);
+            BuildLaunchConfigForTarget(item.target, lcfg);
 
             for (DWORD cpid : toInject) {
                 if (IsPidInjected(cpid)) continue; // already taken over by core CreateProcess hook
@@ -758,6 +889,113 @@ void Backend::WatcherLoop() {
                 } else {
                     AppendLogLine("[Watch] Auto-inject failed for child PID " + std::to_string(cpid) +
                         " (" + childName + ") for " + item.target.name + ": " + err);
+                }
+            }
+        }
+
+        // Process active 60s UpdateGuard watches (catches Squirrel / self-update relaunches)
+        std::vector<UpdateGuardEntry> guardsSnap;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            guardsSnap = m_updateGuards;
+        }
+        if (!guardsSnap.empty()) {
+            auto running = EnumerateProcessesDetailed();
+            for (const auto& g : guardsSnap) {
+                TargetApp app;
+                bool targetExists = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    for (const auto& t : m_targets) {
+                        if (t.id == g.targetId) { app = t; targetExists = true; break; }
+                    }
+                }
+                if (!targetExists) continue;
+
+                for (const auto& p : running) {
+                    if (p.injected || p.fullPath.empty()) continue;
+                    if (g.seenPids.count(p.pid)) continue;
+                    if (p.creationTicks > 0 && p.creationTicks + 20000000ULL < g.armedFileTimeTicks) continue;
+                    if (IsUpdateGuardNoiseProcess(p.name)) continue;
+
+                    std::wstring pKey = NormalizePathKey(p.fullPath);
+                    bool exactPath = (pKey == g.targetPathKey);
+                    bool sameDir = !g.installDirPrefix.empty() &&
+                                   pKey.size() > g.installDirPrefix.size() &&
+                                   pKey.compare(0, g.installDirPrefix.size(), g.installDirPrefix) == 0;
+                    if (!exactPath && !sameDir) continue;
+
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        for (auto& wg : m_updateGuards) {
+                            if (wg.targetId == g.targetId) {
+                                wg.seenPids.insert(p.pid);
+                                break;
+                            }
+                        }
+                    }
+
+                    ProxyLaunchConfig lcfg;
+                    BuildLaunchConfigForTarget(app, lcfg);
+                    std::string err;
+                    std::function<void(const std::string&, const json&)> notify;
+                    if (InjectProcessByPid(p.pid, lcfg, err, false)) {
+                        {
+                            std::lock_guard<std::mutex> lock(m_mutex);
+                            if (exactPath) {
+                                if (app.autoTree) {
+                                    WatchedRoot wr;
+                                    wr.rootPid = p.pid;
+                                    wr.targetId = app.id;
+                                    wr.knownPids[p.pid] = p.creationTicks;
+                                    m_watchedRoots.push_back(std::move(wr));
+                                }
+                                m_updateGuards.erase(
+                                    std::remove_if(m_updateGuards.begin(), m_updateGuards.end(),
+                                        [&](const UpdateGuardEntry& u) { return u.targetId == g.targetId; }),
+                                    m_updateGuards.end());
+                            }
+                            notify = m_notifyCb;
+                        }
+                        AppendLogLine("[UpdateGuard] Re-attached PID " + std::to_string(p.pid) +
+                            " (" + WideToUtf8(p.name) + ") for " + g.targetName);
+                        if (notify) {
+                            notify("updateGuard", {
+                                {"kind", "reattached"},
+                                {"targetId", g.targetId},
+                                {"targetName", g.targetName},
+                                {"pid", p.pid},
+                                {"exe", WideToUtf8(p.name)}
+                            });
+                        }
+                        if (exactPath) break;
+                    } else if (err.find("Administrator") != std::string::npos ||
+                               err.find("elevated") != std::string::npos ||
+                               err.find("UAC") != std::string::npos ||
+                               err.find("ACCESS_DENIED") != std::string::npos ||
+                               err.find("denied") != std::string::npos ||
+                               err.find("权限") != std::string::npos) {
+                        {
+                            std::lock_guard<std::mutex> lock(m_mutex);
+                            m_updateGuards.erase(
+                                std::remove_if(m_updateGuards.begin(), m_updateGuards.end(),
+                                    [&](const UpdateGuardEntry& u) { return u.targetId == g.targetId; }),
+                                m_updateGuards.end());
+                            notify = m_notifyCb;
+                        }
+                        AppendLogLine("[UpdateGuard] Escaped elevated launch PID " + std::to_string(p.pid) +
+                            " (" + WideToUtf8(p.name) + ") for " + g.targetName + ": " + err);
+                        if (notify) {
+                            notify("updateGuard", {
+                                {"kind", "escaped"},
+                                {"targetId", g.targetId},
+                                {"targetName", g.targetName},
+                                {"pid", p.pid},
+                                {"exe", WideToUtf8(p.name)}
+                            });
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -947,6 +1185,15 @@ void Backend::BuildLaunchConfig(
     outCfg.syncHandshake = syncHandshake;
     outCfg.autoTree = autoTree;
     outCfg.guid = guid;
+}
+
+void Backend::BuildLaunchConfigForTarget(const TargetApp& app, ProxyLaunchConfig& outCfg) const {
+    BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.autoTree, app.id, outCfg);
+    outCfg.udpMode = app.udpMode.empty() ? "block_quic" : app.udpMode;
+    outCfg.routeProcesses = JoinRulesCsv(app.routeProcesses);
+    outCfg.directProcesses = JoinRulesCsv(app.directProcesses);
+    outCfg.routeDomains = JoinRulesCsv(app.routeDomains);
+    outCfg.directDomains = JoinRulesCsv(app.directDomains);
 }
 
 int Backend::TestSingleUpstream(const UpstreamNode& node, const std::string& checkUrl) {
@@ -1184,6 +1431,11 @@ json Backend::BuildTargetsJson(const std::vector<RunningProcessItem>& running) {
             {"dnsMode", t.dnsMode},
             {"syncHandshake", t.syncHandshake},
             {"autoTree", t.autoTree},
+            {"udpMode", t.udpMode},
+            {"routeProcesses", t.routeProcesses},
+            {"directProcesses", t.directProcesses},
+            {"routeDomains", t.routeDomains},
+            {"directDomains", t.directDomains},
             {"icon", iconUri},
             {"runningPids", pidsArr},
             {"injectedPids", injArr},
@@ -1423,7 +1675,8 @@ json Backend::BuildDashboardState(const std::vector<DWORD>& changed) {
             {"checkIntervalSec", m_settings.checkIntervalSec},
             {"logLevel", m_settings.logLevel},
             {"minimizeToTray", m_settings.minimizeToTray},
-            {"strictDns", m_settings.strictDns}
+            {"strictDns", m_settings.strictDns},
+            {"onboardingDone", m_settings.onboardingDone}
         }},
         {"upstreams", upArr},
         {"activeUpstream", activeNode},
@@ -1551,6 +1804,14 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                 app.dnsMode = raw.value("dnsMode", m_dns.enabled ? "dot" : "system");
                 app.syncHandshake = raw.value("syncHandshake", false);
                 app.autoTree = raw.value("autoTree", true);
+                {
+                    std::string um = ToLowerAscii(raw.value("udpMode", std::string("block_quic")));
+                    app.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
+                }
+                app.routeProcesses = ParseRuleArrayOrString(raw, "routeProcesses");
+                app.directProcesses = ParseRuleArrayOrString(raw, "directProcesses");
+                app.routeDomains = ParseRuleArrayOrString(raw, "routeDomains");
+                app.directDomains = ParseRuleArrayOrString(raw, "directDomains");
                 existingKeys.insert(key);
                 m_targets.push_back(std::move(app));
                 addedCount++;
@@ -1576,6 +1837,14 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         app.dnsMode = params.value("dnsMode", "dot");
         app.syncHandshake = params.value("syncHandshake", false);
         app.autoTree = params.value("autoTree", true);
+        {
+            std::string um = ToLowerAscii(params.value("udpMode", std::string("block_quic")));
+            app.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
+        }
+        app.routeProcesses = ParseRuleArrayOrString(params, "routeProcesses");
+        app.directProcesses = ParseRuleArrayOrString(params, "directProcesses");
+        app.routeDomains = ParseRuleArrayOrString(params, "routeDomains");
+        app.directDomains = ParseRuleArrayOrString(params, "directDomains");
 
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -1603,6 +1872,14 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                     if (params.contains("dnsMode")) t.dnsMode = params.value("dnsMode", t.dnsMode);
                     if (params.contains("syncHandshake")) t.syncHandshake = params.value("syncHandshake", t.syncHandshake);
                     if (params.contains("autoTree")) t.autoTree = params.value("autoTree", t.autoTree);
+                    if (params.contains("udpMode")) {
+                        std::string um = ToLowerAscii(params.value("udpMode", t.udpMode));
+                        t.udpMode = (um == "socks5_udp" || um == "direct") ? um : "block_quic";
+                    }
+                    if (params.contains("routeProcesses"))  t.routeProcesses  = ParseRuleArrayOrString(params, "routeProcesses");
+                    if (params.contains("directProcesses")) t.directProcesses = ParseRuleArrayOrString(params, "directProcesses");
+                    if (params.contains("routeDomains"))    t.routeDomains    = ParseRuleArrayOrString(params, "routeDomains");
+                    if (params.contains("directDomains"))   t.directDomains   = ParseRuleArrayOrString(params, "directDomains");
                     found = true;
                     break;
                 }
@@ -1988,7 +2265,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
         ProxyLaunchConfig lcfg;
-        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.autoTree, app.id, lcfg);
+        BuildLaunchConfigForTarget(app, lcfg);
 
         DWORD pid = 0;
         std::string err;
@@ -2024,7 +2301,7 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
         ProxyLaunchConfig lcfg;
-        BuildLaunchConfig(app.nodeId, app.dnsMode, app.syncHandshake, app.autoTree, app.id, lcfg);
+        BuildLaunchConfigForTarget(app, lcfg);
 
         const std::wstring targetKey = NormalizePathKeyUtf8(app.path);
         auto procs = EnumerateProcessesDetailed();
@@ -2059,6 +2336,19 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         }
         if (!found) return { {"ok", false}, {"error", "Target not found"} };
 
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_manualStopUntilMs[id] = GetTickCount64() + 5000ULL;
+            m_updateGuards.erase(
+                std::remove_if(m_updateGuards.begin(), m_updateGuards.end(),
+                    [&](const UpdateGuardEntry& g) { return g.targetId == id; }),
+                m_updateGuards.end());
+            m_watchedRoots.erase(
+                std::remove_if(m_watchedRoots.begin(), m_watchedRoots.end(),
+                    [&](const WatchedRoot& w) { return w.targetId == id; }),
+                m_watchedRoots.end());
+        }
+
         const std::wstring targetKey = NormalizePathKeyUtf8(app.path);
         auto procs = EnumerateProcessesDetailed();
         int killed = 0;
@@ -2089,6 +2379,13 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         std::string path = params.value("path", "");
         if (path.empty()) return { {"ok", false}, {"error", "Target path is required"} };
         const std::wstring targetKey = NormalizePathKeyUtf8(path);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_updateGuards.erase(
+                std::remove_if(m_updateGuards.begin(), m_updateGuards.end(),
+                    [&](const UpdateGuardEntry& g) { return g.targetPathKey == targetKey; }),
+                m_updateGuards.end());
+        }
         auto procs = EnumerateProcessesDetailed();
         int killed = 0;
         std::string err;
@@ -2299,6 +2596,128 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         return { {"ok", true}, {"state", BuildDashboardState()} };
     }
 
+    if (method == "upstream/scanLocal") {
+        struct LocalCandidate {
+            const char* name;
+            const char* type;
+            const char* addr;
+            int port;
+        };
+        static const LocalCandidate kCandidates[] = {
+            {"Clash Verge Rev",   "Mixed",  "127.0.0.1:7897",  7897},
+            {"Clash for Windows", "Mixed",  "127.0.0.1:7890",  7890},
+            {"Clash (SOCKS)",     "SOCKS5", "127.0.0.1:7891",  7891},
+            {"v2rayN (SOCKS5)",   "SOCKS5", "127.0.0.1:10808", 10808},
+            {"v2rayN (HTTP)",     "Mixed",  "127.0.0.1:10809", 10809},
+            {"v2rayN (Mixed)",    "Mixed",  "127.0.0.1:10807", 10807},
+            {"NekoBox (SOCKS5)",  "SOCKS5", "127.0.0.1:2080",  2080},
+            {"NekoBox (HTTP)",    "Mixed",  "127.0.0.1:2081",  2081},
+            {"Local SOCKS5",      "SOCKS5", "127.0.0.1:1080",  1080},
+            {"Local HTTP",        "Mixed",  "127.0.0.1:8080",  8080}
+        };
+
+        std::string checkUrl;
+        std::set<std::string> existingAddrs;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            checkUrl = m_settings.checkUrl;
+            for (const auto& u : m_upstreams) {
+                existingAddrs.insert(ToLowerAscii(u.addr));
+            }
+        }
+
+        const size_t n = sizeof(kCandidates) / sizeof(kCandidates[0]);
+        struct ProbeResult {
+            std::string name;
+            std::string type;
+            std::string addr;
+            bool portOpen = false;
+            int latencyMs = -2;
+            bool alreadyAdded = false;
+        };
+        std::vector<ProbeResult> results(n);
+        std::vector<std::thread> workers;
+        workers.reserve(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            workers.emplace_back([&, i]() {
+                const auto& c = kCandidates[i];
+                ProbeResult pr;
+                pr.name = c.name;
+                pr.type = c.type;
+                pr.addr = c.addr;
+                pr.alreadyAdded = existingAddrs.count(ToLowerAscii(pr.addr)) > 0;
+
+                // Fast localhost TCP listen check (350ms timeout)
+                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s != INVALID_SOCKET) {
+                    u_long nb = 1;
+                    ioctlsocket(s, FIONBIO, &nb);
+                    sockaddr_in sa = {};
+                    sa.sin_family = AF_INET;
+                    sa.sin_port = htons((u_short)c.port);
+                    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+                    connect(s, (sockaddr*)&sa, sizeof(sa));
+                    fd_set wfds, efds;
+                    FD_ZERO(&wfds); FD_ZERO(&efds);
+                    FD_SET(s, &wfds); FD_SET(s, &efds);
+                    timeval tv = { 0, 350000 };
+                    int sel = select(0, NULL, &wfds, &efds, &tv);
+                    int soErr = 1; int errLen = sizeof(soErr);
+                    if (sel > 0 && !FD_ISSET(s, &efds) &&
+                        getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soErr, &errLen) == 0 && soErr == 0) {
+                        pr.portOpen = true;
+                    }
+                    closesocket(s);
+                }
+
+                if (pr.portOpen) {
+                    UpstreamNode probe;
+                    probe.name = c.name;
+                    probe.type = c.type;
+                    probe.addr = c.addr;
+                    pr.latencyMs = TestSingleUpstream(probe, checkUrl);
+                    if (pr.latencyMs < 0) {
+                        // Mixed ports often speak both; try alternate protocol once.
+                        probe.type = (pr.type == "SOCKS5") ? "Mixed" : "SOCKS5";
+                        int altLat = TestSingleUpstream(probe, checkUrl);
+                        if (altLat >= 0) {
+                            pr.type = probe.type;
+                            pr.latencyMs = altLat;
+                        }
+                    }
+                }
+                results[i] = std::move(pr);
+            });
+        }
+        for (auto& w : workers) w.join();
+
+        std::sort(results.begin(), results.end(), [](const ProbeResult& a, const ProbeResult& b) {
+            int rankA = (a.latencyMs >= 0) ? 0 : (a.portOpen ? 1 : 2);
+            int rankB = (b.latencyMs >= 0) ? 0 : (b.portOpen ? 1 : 2);
+            if (rankA != rankB) return rankA < rankB;
+            if (rankA == 0 && a.latencyMs != b.latencyMs) return a.latencyMs < b.latencyMs;
+            return a.addr < b.addr;
+        });
+
+        json items = json::array();
+        int bestIdx = -1;
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& r = results[i];
+            if (!r.portOpen) continue;
+            if (bestIdx < 0 && r.latencyMs >= 0) bestIdx = (int)items.size();
+            items.push_back({
+                {"name", r.name},
+                {"type", r.type},
+                {"addr", r.addr},
+                {"portOpen", r.portOpen},
+                {"latencyMs", r.latencyMs},
+                {"alreadyAdded", r.alreadyAdded}
+            });
+        }
+        return { {"ok", true}, {"items", items}, {"bestIndex", bestIdx} };
+    }
+
     if (method == "dns/update") {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -2331,6 +2750,9 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
             if (params.contains("strictDns")) {
                 m_settings.strictDns = params.value("strictDns", m_settings.strictDns);
                 m_dns.enabled = m_settings.strictDns;
+            }
+            if (params.contains("onboardingDone")) {
+                m_settings.onboardingDone = params.value("onboardingDone", m_settings.onboardingDone);
             }
         }
         SaveConfig();

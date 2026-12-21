@@ -18,11 +18,12 @@ set(CORE_SOURCES
 
 add_library(ghost_core MODULE ${CORE_SOURCES})
 add_library(ghost_injector STATIC ghost_injector.cpp)
-add_executable(ghost_launcher ghost_launcher.cpp)
+add_executable(ghost_launcher WIN32 ghost_launcher.cpp)
 add_executable(ghost_dns_dump ghost_dns_dump.cpp)
 
 target_link_libraries(ghost_core minhook ws2_32)
 target_link_libraries(ghost_injector ws2_32 psapi shell32 advapi32)
+target_link_libraries(ghost_launcher shell32 ole32)
 target_link_libraries(ghost_dns_dump ws2_32)
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)

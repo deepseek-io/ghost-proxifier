@@ -118,6 +118,11 @@ struct GlobalConfig {
     int DnsProxyPort = 0;
     bool SyncHandshake = false;
     bool AutoTree = false; // smart mode: suspend + inject child processes before they run
+    std::string UdpMode = "block_quic"; // "block_quic" | "socks5_udp" | "direct"
+    std::vector<std::string> RouteProcesses;
+    std::vector<std::string> DirectProcesses;
+    std::vector<std::string> RouteDomains;
+    std::vector<std::string> DirectDomains;
 };
 extern GlobalConfig g_Config;
 extern std::mutex g_ConfigMutex;
@@ -259,6 +264,9 @@ DWORD WINAPI DelayedInitThread(LPVOID);
 void LoadConfigFromEnv();
 void ScrubGhostEnvFromSelf();
 std::vector<wchar_t> BuildChildEnvironmentBlock(const void* callerEnv, bool callerEnvIsUnicode);
+bool IsCurrentProcessBypassed();
+bool ShouldRouteDirect(const char* ipStr, const std::string& domain);
+bool ShouldDnsBypassForDomain(const std::string& domain);
 
 // proxy.cpp
 bool PerformHttpConnect(SOCKET s, const char* ip_str, int port, int family, const std::string& domain);
@@ -272,6 +280,15 @@ void CloseProxySocketState(SOCKET s);
 void MarkQuicRejectedLogged(SOCKET s, bool& firstLog);
 ProxyHandshakeResult EnsureProxyHandshake(SOCKET s);
 void StartBackgroundHandshake(SOCKET s);
+
+// UDP Associate (RFC 1928)
+bool EnsureSocks5UdpAssociate(SOCKET s, sockaddr_storage& outRelay, int& outRelayLen);
+bool RegisterUdpConnectedPeer(SOCKET s, const sockaddr* peer, int peerLen, const sockaddr_storage& relay, int relayLen);
+bool GetUdpConnectedPeer(SOCKET s, sockaddr_storage& outPeer, int& outPeerLen, sockaddr_storage& outRelay, int& outRelayLen);
+bool WrapSocks5UdpPacket(const sockaddr* to, int tolen, const char* payload, int len, std::vector<char>& outPacket);
+bool UnwrapSocks5UdpPacketIfFromRelay(SOCKET s, const sockaddr* from, int fromlen, char* buf, int& inOutLen, sockaddr* outSrc, int* inOutFromLen);
+bool UnwrapSocks5UdpWsaBufIfFromRelay(SOCKET s, const sockaddr* from, int fromlen, LPWSABUF lpBuffers, DWORD dwBufferCount, DWORD& inOutBytes, sockaddr* outSrc, int* inOutFromLen);
+void CloseUdpAssoc(SOCKET s);
 
 // dns.cpp
 DWORD WINAPI DnsProxyThread(LPVOID p);

@@ -312,6 +312,11 @@ bool WriteDllConfigFile(const std::wstring& dllDir, const ProxyLaunchConfig& cfg
     f << "auto_tree=" << (cfg.autoTree ? "1" : "0") << "\n";
     f << "log_port=" << cfg.logPort << "\n";
     f << "stats_port=" << cfg.statsPort << "\n";
+    f << "udp_mode=" << (cfg.udpMode.empty() ? "block_quic" : cfg.udpMode) << "\n";
+    f << "route_processes=" << cfg.routeProcesses << "\n";
+    f << "direct_processes=" << cfg.directProcesses << "\n";
+    f << "route_domains=" << cfg.routeDomains << "\n";
+    f << "direct_domains=" << cfg.directDomains << "\n";
     f.flush();
     bool ok = !f.fail();
     f.close();
@@ -337,6 +342,11 @@ static void ApplyGhostEnvToSelf(const ProxyLaunchConfig& cfg) {
     SetEnvironmentVariableA("GHOST_STATS_PORT", std::to_string(cfg.statsPort).c_str());
     // Always set or clear, so a GUID from a previous injection never leaks into this one.
     SetEnvironmentVariableA("GHOST_GUID", cfg.guid.empty() ? NULL : cfg.guid.c_str());
+    SetEnvironmentVariableA("GHOST_UDP_MODE", cfg.udpMode.empty() ? "block_quic" : cfg.udpMode.c_str());
+    SetEnvironmentVariableA("GHOST_ROUTE_PROCESSES", cfg.routeProcesses.empty() ? NULL : cfg.routeProcesses.c_str());
+    SetEnvironmentVariableA("GHOST_DIRECT_PROCESSES", cfg.directProcesses.empty() ? NULL : cfg.directProcesses.c_str());
+    SetEnvironmentVariableA("GHOST_ROUTE_DOMAINS", cfg.routeDomains.empty() ? NULL : cfg.routeDomains.c_str());
+    SetEnvironmentVariableA("GHOST_DIRECT_DOMAINS", cfg.directDomains.empty() ? NULL : cfg.directDomains.c_str());
 }
 
 bool InjectProcessByPid(DWORD pid, const ProxyLaunchConfig& cfg, std::string& outError, bool allowElevation) {
@@ -406,6 +416,15 @@ static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& 
     } else {
         envMap.erase(L"GHOST_GUID");  // don't inherit a stale GUID from our own env
     }
+    envMap[L"GHOST_UDP_MODE"] = Utf8ToWide(cfg.udpMode.empty() ? "block_quic" : cfg.udpMode);
+    auto setOrErase = [&](const wchar_t* key, const std::string& val) {
+        if (!val.empty()) envMap[key] = Utf8ToWide(val);
+        else envMap.erase(key);
+    };
+    setOrErase(L"GHOST_ROUTE_PROCESSES", cfg.routeProcesses);
+    setOrErase(L"GHOST_DIRECT_PROCESSES", cfg.directProcesses);
+    setOrErase(L"GHOST_ROUTE_DOMAINS", cfg.routeDomains);
+    setOrErase(L"GHOST_DIRECT_DOMAINS", cfg.directDomains);
 
     std::vector<wchar_t> block;
     for (const auto& kv : envMap) {
@@ -417,6 +436,8 @@ static std::vector<wchar_t> BuildChildEnvironmentBlock(const ProxyLaunchConfig& 
     return block;
 }
 
+ResolvedShortcut ResolveWindowsShortcut(const std::wstring& lnkPath);
+
 bool LaunchProcessSuspendedAndInject(
     const std::wstring& exePath,
     const std::wstring& args,
@@ -424,22 +445,55 @@ bool LaunchProcessSuspendedAndInject(
     DWORD& outPid,
     std::string& outError) {
     outPid = 0;
-    if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        outError = "Target executable does not exist: " + WideToUtf8(exePath);
+
+    std::wstring effectivePath = exePath;
+    std::wstring effectiveArgs = args;
+    std::wstring workDir;
+
+    if (effectivePath.size() >= 4 && _wcsicmp(effectivePath.c_str() + effectivePath.size() - 4, L".lnk") == 0) {
+        ResolvedShortcut rs = ResolveWindowsShortcut(effectivePath);
+        if (!rs.ok || rs.targetPath.empty()) {
+            outError = "Failed to resolve shortcut: " + WideToUtf8(exePath);
+            return false;
+        }
+        effectivePath = rs.targetPath;
+        if (!rs.args.empty()) {
+            effectiveArgs = effectiveArgs.empty() ? rs.args : (rs.args + L" " + effectiveArgs);
+        }
+        workDir = rs.workDir;
+    }
+
+    if (GetFileAttributesW(effectivePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        outError = "Target executable does not exist: " + WideToUtf8(effectivePath);
         return false;
     }
 
-    std::wstring cmdLine = L"\"" + exePath + L"\"";
-    if (!args.empty()) {
-        cmdLine += L" " + args;
+    std::wstring launchApp = effectivePath;
+    std::wstring cmdLine;
+    bool isBatch =
+        (effectivePath.size() >= 4 && _wcsicmp(effectivePath.c_str() + effectivePath.size() - 4, L".bat") == 0) ||
+        (effectivePath.size() >= 4 && _wcsicmp(effectivePath.c_str() + effectivePath.size() - 4, L".cmd") == 0);
+    if (isBatch) {
+        wchar_t sysDir[MAX_PATH] = {};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        launchApp = std::wstring(sysDir) + L"\\cmd.exe";
+        cmdLine = L"\"" + launchApp + L"\" /c \"\"" + effectivePath + L"\"";
+        if (!effectiveArgs.empty()) cmdLine += L" " + effectiveArgs;
+        cmdLine += L"\"";
+    } else {
+        cmdLine = L"\"" + launchApp + L"\"";
+        if (!effectiveArgs.empty()) {
+            cmdLine += L" " + effectiveArgs;
+        }
     }
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
 
-    std::wstring workDir;
-    size_t slash = exePath.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        workDir = exePath.substr(0, slash);
+    if (workDir.empty()) {
+        size_t slash = effectivePath.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            workDir = effectivePath.substr(0, slash);
+        }
     }
 
     std::wstring exeDir = GetExeDirectory();
@@ -452,7 +506,7 @@ bool LaunchProcessSuspendedAndInject(
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
     if (!CreateProcessW(
-            exePath.c_str(),
+            launchApp.c_str(),
             cmdBuf.data(),
             NULL, NULL, FALSE,
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
@@ -726,6 +780,141 @@ static void ScanDirectoryForApps(
     FindClose(hFind);
 }
 
+static std::wstring ReadRegStringW(HKEY hKey, const wchar_t* valueName) {
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, valueName, NULL, &type, NULL, &cb) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || cb < sizeof(wchar_t)) {
+        return L"";
+    }
+    std::wstring buf(cb / sizeof(wchar_t), L'\0');
+    if (RegQueryValueExW(hKey, valueName, NULL, &type, (LPBYTE)&buf[0], &cb) != ERROR_SUCCESS) {
+        return L"";
+    }
+    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+    if (type == REG_EXPAND_SZ && !buf.empty()) {
+        wchar_t exp[MAX_PATH] = {};
+        if (ExpandEnvironmentStringsW(buf.c_str(), exp, MAX_PATH) > 0) return exp;
+    }
+    return buf;
+}
+
+static std::wstring CleanIconOrExePathW(std::wstring raw) {
+    while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) raw.erase(raw.begin());
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) raw.pop_back();
+    if (raw.empty()) return L"";
+    if (raw.front() == L'"') {
+        size_t endQ = raw.find(L'"', 1);
+        if (endQ != std::wstring::npos) {
+            raw = raw.substr(1, endQ - 1);
+        } else {
+            raw.erase(raw.begin());
+        }
+    } else {
+        size_t comma = raw.rfind(L',');
+        if (comma != std::wstring::npos) {
+            bool allDigits = true;
+            for (size_t i = comma + 1; i < raw.size(); ++i) {
+                wchar_t c = raw[i];
+                if (c != L'-' && (c < L'0' || c > L'9')) { allDigits = false; break; }
+            }
+            if (allDigits && comma + 1 < raw.size()) raw = raw.substr(0, comma);
+        }
+    }
+    if (!EndsWithCaseInsensitive(raw, L".exe")) return L"";
+    DWORD attr = GetFileAttributesW(raw.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return L"";
+    return raw;
+}
+
+static void ScanUninstallRegistryHive(
+    HKEY rootHive,
+    REGSAM viewFlag,
+    std::vector<DiscoveredAppItem>& out,
+    std::map<std::wstring, size_t>& dedupIndex) {
+    HKEY hUninstall = NULL;
+    if (RegOpenKeyExW(rootHive,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            0, KEY_READ | viewFlag, &hUninstall) != ERROR_SUCCESS) {
+        return;
+    }
+
+    for (DWORD idx = 0; out.size() < 260; ++idx) {
+        wchar_t subName[256] = {};
+        DWORD subLen = 256;
+        if (RegEnumKeyExW(hUninstall, idx, subName, &subLen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY hSub = NULL;
+        if (RegOpenKeyExW(hUninstall, subName, 0, KEY_READ | viewFlag, &hSub) != ERROR_SUCCESS) {
+            continue;
+        }
+
+        std::wstring displayName = ReadRegStringW(hSub, L"DisplayName");
+        std::wstring displayIcon = ReadRegStringW(hSub, L"DisplayIcon");
+        std::wstring installLoc = ReadRegStringW(hSub, L"InstallLocation");
+        DWORD sysComp = 0;
+        DWORD cbComp = sizeof(sysComp);
+        bool isSysComp = (RegQueryValueExW(hSub, L"SystemComponent", NULL, NULL, (LPBYTE)&sysComp, &cbComp) == ERROR_SUCCESS && sysComp == 1);
+        RegCloseKey(hSub);
+
+        if (isSysComp || displayName.empty() || IsNoisyExecutableName(ToLowerWide(displayName))) {
+            continue;
+        }
+
+        std::wstring exePath = CleanIconOrExePathW(displayIcon);
+        if (exePath.empty() && !installLoc.empty()) {
+            while (!installLoc.empty() && (installLoc.back() == L'\\' || installLoc.back() == L'/')) {
+                installLoc.pop_back();
+            }
+            DWORD dirAttr = GetFileAttributesW(installLoc.c_str());
+            if (dirAttr != INVALID_FILE_ATTRIBUTES && (dirAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+                WIN32_FIND_DATAW fd = {};
+                HANDLE hf = FindFirstFileW((installLoc + L"\\*.exe").c_str(), &fd);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    std::wstring bestCandidate;
+                    std::wstring nameLower = ToLowerWide(displayName);
+                    do {
+                        std::wstring fn = fd.cFileName;
+                        std::wstring fnLower = ToLowerWide(fn);
+                        if (IsNoisyExecutableName(fnLower)) continue;
+                        std::wstring stem = ToLowerWide(StripExtension(fn));
+                        if (nameLower.find(stem) != std::wstring::npos || stem.find(nameLower) != std::wstring::npos) {
+                            bestCandidate = installLoc + L"\\" + fn;
+                            break;
+                        }
+                        if (bestCandidate.empty()) bestCandidate = installLoc + L"\\" + fn;
+                    } while (FindNextFileW(hf, &fd));
+                    FindClose(hf);
+                    exePath = bestCandidate;
+                }
+            }
+        }
+
+        if (exePath.empty()) continue;
+        std::wstring exeLower = ToLowerWide(GetFileNameFromPath(exePath));
+        if (IsNoisyExecutableName(exeLower)) continue;
+
+        // Avoid cluttering the list with generic system hosts.
+        if (exeLower == L"msiexec.exe" || exeLower == L"rundll32.exe" ||
+            exeLower == L"cmd.exe" || exeLower == L"powershell.exe") {
+            continue;
+        }
+
+        std::wstring dedupKey = ToLowerWide(exePath) + L"|";
+        if (dedupIndex.find(dedupKey) != dedupIndex.end()) continue;
+
+        DiscoveredAppItem item;
+        item.name = WideToUtf8(displayName);
+        item.path = WideToUtf8(exePath);
+        item.source = "注册表安装";
+        item.icon = ExtractIconDataUri(exePath);
+        dedupIndex[dedupKey] = out.size();
+        out.push_back(std::move(item));
+    }
+    RegCloseKey(hUninstall);
+}
+
 std::vector<DiscoveredAppItem> ScanInstalledApps() {
     HRESULT coHr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     std::vector<DiscoveredAppItem> out;
@@ -748,6 +937,10 @@ std::vector<DiscoveredAppItem> ScanInstalledApps() {
     if (!localAppData.empty()) {
         ScanDirectoryForApps(localAppData + L"\\Programs", "本地安装", 2, true, out, dedupIndex);
     }
+
+    ScanUninstallRegistryHive(HKEY_CURRENT_USER, 0, out, dedupIndex);
+    ScanUninstallRegistryHive(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, out, dedupIndex);
+    ScanUninstallRegistryHive(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, out, dedupIndex);
 
     std::sort(out.begin(), out.end(), [](const DiscoveredAppItem& a, const DiscoveredAppItem& b) {
         return _stricmp(a.name.c_str(), b.name.c_str()) < 0;

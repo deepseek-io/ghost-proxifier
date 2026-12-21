@@ -449,7 +449,7 @@ void WebViewHost::HandleWebMessage(const std::wstring& jsonText, const std::vect
     // mutates state and is serialized (G-08).
     static const char* const kConcurrentMethods[] = {
         "state/get", "processes/list", "targets/scanApps", "targets/checkRunning",
-        "diagnostics/run", "upstream/test", "upstream/testAll",
+        "diagnostics/run", "upstream/test", "upstream/testAll", "upstream/scanLocal",
     };
     bool serialize = true;
     for (const char* m : kConcurrentMethods) {
