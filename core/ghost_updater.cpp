@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "zone_util.h"
+
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 
@@ -173,6 +175,9 @@ bool CopyTreeWithRollback(
                 break;
             }
         } else {
+            if (relPrefix.empty() && _wcsicmp(fd.cFileName, L"config.json") == 0 && FileExistsW(dFull)) {
+                continue;
+            }
             if (FileExistsW(dFull)) {
                 size_t slash = bFull.find_last_of(L"\\/");
                 if (slash != std::wstring::npos) EnsureDirRecursiveW(bFull.substr(0, slash));
@@ -265,6 +270,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             std::vector<std::wstring> backedUp, added;
             if (CopyTreeWithRollback(payloadRoot, targetDir, rollbackDir, backedUp, added)) {
                 DeleteDirectoryRecursiveW(rollbackDir);
+                StripZoneIdentifierRecursive(targetDir);
                 rc = 0;
             } else {
                 RollbackFiles(targetDir, rollbackDir, backedUp, added);

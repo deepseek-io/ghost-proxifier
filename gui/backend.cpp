@@ -1986,11 +1986,18 @@ json Backend::BuildDashboardState(const std::vector<DWORD>& changed) {
     }
     m_terminalPids = std::move(aliveTerms);
 
+#ifndef GHOST_APP_VERSION
+#define GHOST_APP_VERSION "1.0.0"
+#endif
+#ifndef GHOST_UPDATE_REPO
+#define GHOST_UPDATE_REPO "deepseek-io/ghost-proxifier"
+#endif
+
     ServiceStatusInfo svcInfo = QueryWatchdogServiceStatus();
 
     return {
         {"rev", rev},
-        {"version", "1.0.0-gui"},
+        {"version", std::string(GHOST_APP_VERSION) + "-gui"},
         {"service", {
             {"installed", svcInfo.installed},
             {"running", svcInfo.running},
@@ -3212,8 +3219,9 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
         };
 
         std::string body, err;
-        if (!winHttpGet(L"https://api.github.com/repos/deepseek-io/ghost-proxifier/releases/latest", body, err)) {
-            return { {"ok", false}, {"error", err}, {"currentVersion", "1.0.0"} };
+        std::wstring apiUrl = L"https://api.github.com/repos/" + Utf8ToWide(GHOST_UPDATE_REPO) + L"/releases/latest";
+        if (!winHttpGet(apiUrl.c_str(), body, err)) {
+            return { {"ok", false}, {"error", err}, {"currentVersion", GHOST_APP_VERSION} };
         }
         try {
             json rel = json::parse(body);
@@ -3231,27 +3239,34 @@ json Backend::HandleRpc(const std::string& method, const json& params) {
                 while (parts.size() < 3) parts.push_back(0);
                 return parts;
             };
-            auto curV = parseVer("1.0.0");
+            auto curV = parseVer(GHOST_APP_VERSION);
             auto newV = parseVer(tag);
             bool hasUpdate = (newV > curV);
             std::string dlUrl, assetName;
             uint64_t assetSize = 0;
+#ifdef GHOST_ENABLE_OFFICIAL_IMPORT
+            const std::string wantEdition = "pro";
+#else
+            const std::string wantEdition = "standard";
+#endif
             if (rel.contains("assets") && rel["assets"].is_array()) {
                 for (const auto& a : rel["assets"]) {
                     std::string aname = a.value("name", "");
                     std::string url = a.value("browser_download_url", "");
                     std::string low = ToLowerAscii(aname);
                     if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".zip") == 0) {
-                        dlUrl = url;
-                        assetName = aname;
-                        assetSize = a.value("size", (uint64_t)0);
-                        if (low.find("standard") != std::string::npos || low.find("win64") != std::string::npos) break;
+                        if (dlUrl.empty() || low.find(wantEdition) != std::string::npos) {
+                            dlUrl = url;
+                            assetName = aname;
+                            assetSize = a.value("size", (uint64_t)0);
+                            if (low.find(wantEdition) != std::string::npos) break;
+                        }
                     }
                 }
             }
             return {
                 {"ok", true},
-                {"currentVersion", "1.0.0"},
+                {"currentVersion", GHOST_APP_VERSION},
                 {"latestVersion", tag},
                 {"releaseName", relName},
                 {"notes", notes},

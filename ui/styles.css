@@ -357,12 +357,12 @@ html, body {
   background: #8b91a3;
 }
 
-/* Quick Actions Row (5 cards matching official 1.3.0) */
+/* Quick Actions Row */
 .quick-actions-5 {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 24px;
+  gap: clamp(8px, 1vw, 14px);
+  margin-bottom: clamp(14px, 1.8vw, 24px);
 }
 
 .action-card {
@@ -370,7 +370,7 @@ html, body {
   background: rgba(255, 255, 255, 0.85);
   border: 1.5px dashed #b9c5ea;
   border-radius: var(--radius);
-  padding: 20px 10px;
+  padding: clamp(12px, 1.4vw, 18px) 10px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -440,6 +440,7 @@ html, body {
 
 .workspace-left {
   min-width: 0;
+  container-type: inline-size;
 }
 
 .section-header {
@@ -470,8 +471,8 @@ html, body {
 /* App Cards Grid */
 .app-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(clamp(104px, 14cqi, 148px), 1fr));
+  gap: clamp(8px, 1.2cqi, 14px);
 }
 
 .app-card {
@@ -480,11 +481,11 @@ html, body {
   border: 1px solid var(--border);
   border-top: 3px solid #7c5dfa;
   border-radius: var(--radius);
-  padding: 22px 12px 16px;
+  padding: clamp(14px, 2cqi, 22px) clamp(8px, 1.1cqi, 12px) clamp(10px, 1.4cqi, 16px);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  gap: clamp(6px, 1cqi, 12px);
   cursor: pointer;
   box-shadow: var(--shadow);
   transition: border-color 0.15s, box-shadow 0.15s, transform 0.12s;
@@ -562,21 +563,21 @@ html, body {
 
 .app-icon-wrap {
   position: relative;
-  width: 52px;
-  height: 52px;
-  border-radius: 12px;
+  width: clamp(34px, 5.2cqi, 52px);
+  height: clamp(34px, 5.2cqi, 52px);
+  border-radius: clamp(8px, 1.2cqi, 12px);
   background: #f3f5fa;
   display: flex;
   align-items: center;
   justify-content: center;
   font-weight: 700;
   color: var(--primary);
-  font-size: 20px;
+  font-size: clamp(15px, 2cqi, 20px);
 }
 
 .app-icon-wrap img {
-  width: 38px;
-  height: 38px;
+  width: 72%;
+  height: 72%;
   object-fit: contain;
 }
 
@@ -615,15 +616,15 @@ html, body {
 }
 
 .group-icon-grid {
-  width: 52px;
-  height: 52px;
-  border-radius: 12px;
+  width: clamp(34px, 5.2cqi, 52px);
+  height: clamp(34px, 5.2cqi, 52px);
+  border-radius: clamp(8px, 1.2cqi, 12px);
   background: #eff2f8;
-  padding: 6px;
+  padding: clamp(4px, 0.7cqi, 6px);
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   grid-template-rows: repeat(2, 1fr);
-  gap: 4px;
+  gap: clamp(2px, 0.4cqi, 4px);
 }
 
 .group-mini-cell {
@@ -633,21 +634,21 @@ html, body {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  font-size: 10px;
+  font-size: clamp(8px, 1cqi, 10px);
   font-weight: 700;
   color: var(--primary);
 }
 
 .group-mini-cell img {
-  width: 16px;
-  height: 16px;
+  width: 72%;
+  height: 72%;
   object-fit: contain;
 }
 
 .terminal-preview-box {
-  width: 52px;
-  height: 52px;
-  border-radius: 12px;
+  width: clamp(34px, 5.2cqi, 52px);
+  height: clamp(34px, 5.2cqi, 52px);
+  border-radius: clamp(8px, 1.2cqi, 12px);
   background: #e1ede6;
   display: flex;
   align-items: center;
@@ -2180,10 +2181,53 @@ html, body {
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 
-@media (max-width: 1020px) {
+@media (max-width: 1100px) {
   .quick-actions-5 {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+    gap: 8px;
+    margin-bottom: 16px;
   }
+  .action-card {
+    flex-direction: row;
+    justify-content: flex-start;
+    padding: 9px 12px;
+    gap: 9px;
+    text-align: left;
+  }
+  .action-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+  .action-title {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .action-desc {
+    display: none;
+  }
+  .card-corner-tag {
+    position: static;
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 680px) {
+  .quick-actions-5 {
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    gap: 6px;
+  }
+  .action-card {
+    padding: 7px 10px;
+  }
+}
+
+@media (max-width: 1020px) {
   .workspace-split,
   .upstream-layout,
   .traffic-layout,
@@ -2397,4 +2441,27 @@ html, body {
   border-radius: 7px;
   background: #fff;
   color: var(--text);
+}
+
+.nav-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #ef4444;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.update-notes {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text);
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
 }

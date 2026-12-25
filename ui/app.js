@@ -101,6 +101,10 @@
     const editionLabel = tr('sidebar.editionPrefix');
     document.getElementById('sidebarNodeInfo').textContent = up ? `${up.addr} (${up.name})` : tr('sidebar.noNode');
     document.getElementById('sidebarVersion').textContent = `${editionLabel} · v${appState.version || '1.0.0'}`;
+    const updBadge = document.getElementById('updStatusBadge');
+    if (updBadge && !pendingUpdateUrl) {
+      updBadge.textContent = `v${appState.version || '1.0.0'}`;
+    }
     document.getElementById('topPillNode').textContent = up ? up.name : tr('home.pill.noConfig');
     document.getElementById('btnHomeImportOfficial').classList.toggle('hidden', !canImport);
     document.getElementById('btnUpImportOfficial').classList.toggle('hidden', !canImport);
@@ -2356,17 +2360,21 @@
     if (res.state) applyState(res.state);
     showToast(res.ok ? tr('set.svcNotInstalled') : (res.error || tr('toast.opFail')), !res.ok);
   });
-  document.getElementById('btnCheckUpdate').addEventListener('click', async () => {
+  async function runUpdateCheck(silent) {
     const btn = document.getElementById('btnCheckUpdate');
     const badge = document.getElementById('updStatusBadge');
     const desc = document.getElementById('updDescText');
     const applyBtn = document.getElementById('btnApplyUpdate');
-    btn.disabled = true;
-    btn.textContent = tr('set.updChecking');
+    const notesBox = document.getElementById('updNotesBox');
+    const navDot = document.getElementById('navUpdateDot');
+    if (!silent) {
+      btn.disabled = true;
+      btn.textContent = tr('set.updChecking');
+    }
     try {
       const res = await rpc('app/checkUpdate');
       if (!res.ok) {
-        showToast(res.error || tr('toast.opFail'), true);
+        if (!silent) showToast(res.error || tr('toast.opFail'), true);
         return;
       }
       if (res.hasUpdate && res.downloadUrl) {
@@ -2375,19 +2383,39 @@
         badge.className = 'badge badge-green';
         desc.textContent = tr('set.updFound', { ver: res.latestVersion, name: res.assetName || '' });
         applyBtn.classList.remove('hidden');
+        if (navDot) navDot.classList.remove('hidden');
+        if (notesBox) {
+          const notes = (res.notes || '').trim();
+          notesBox.textContent = notes;
+          notesBox.classList.toggle('hidden', !notes);
+        }
+        if (silent) {
+          showToast(tr('set.updFoundToast', { ver: res.latestVersion }));
+        }
       } else {
         pendingUpdateUrl = '';
-        badge.textContent = res.latestVersion || 'v1.0.0-gui';
+        badge.textContent = res.latestVersion || `v${(appState && appState.version) || '1.0.0'}`;
         badge.className = 'badge badge-gray';
         desc.textContent = tr('set.updLatest');
         applyBtn.classList.add('hidden');
-        showToast(tr('set.updLatest'));
+        if (navDot) navDot.classList.add('hidden');
+        if (notesBox) {
+          notesBox.textContent = '';
+          notesBox.classList.add('hidden');
+        }
+        if (!silent) showToast(tr('set.updLatest'));
       }
+    } catch (_) {
+      // Silent startup check ignores transient network errors
     } finally {
-      btn.disabled = false;
-      btn.textContent = tr('set.updCheck');
+      if (!silent) {
+        btn.disabled = false;
+        btn.textContent = tr('set.updCheck');
+      }
     }
-  });
+  }
+
+  document.getElementById('btnCheckUpdate').addEventListener('click', () => runUpdateCheck(false));
   document.getElementById('btnApplyUpdate').addEventListener('click', async () => {
     if (!pendingUpdateUrl) return;
     showToast(tr('set.updApplying'));
@@ -2441,6 +2469,7 @@
         onboardingAutoChecked = true;
         openOnboardingModal();
       }
+      setTimeout(() => runUpdateCheck(true), 1500);
     }
   }).catch(() => {});
 })();

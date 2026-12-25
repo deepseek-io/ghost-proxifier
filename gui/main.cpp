@@ -11,6 +11,7 @@
 #include "backend.h"
 #include "webview_host.h"
 #include "process_manager.h"
+#include "zone_util.h"
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -259,6 +260,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         Gdiplus::GdiplusShutdown(gdiplusToken);
         CoUninitialize();
         return 0;
+    }
+
+    {
+        wchar_t exePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(NULL, exePath, MAX_PATH) > 0) {
+            std::wstring dir(exePath);
+            size_t sep = dir.find_last_of(L"\\/");
+            if (sep != std::wstring::npos) {
+                StripZoneIdentifierRecursive(dir.substr(0, sep));
+            }
+        }
     }
 
     WNDCLASSEXW wc = { sizeof(wc) };

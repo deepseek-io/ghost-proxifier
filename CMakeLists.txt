@@ -15,6 +15,8 @@ endforeach()
 
 option(BUILD_GUI "Build Ghost Proxifier WebView2 GUI" ON)
 option(GHOST_ENABLE_OFFICIAL_IMPORT "Enable importing configuration from official GhostProxifier" OFF)
+set(GHOST_APP_VERSION "1.0.0" CACHE STRING "Application semantic version (without v prefix)")
+set(GHOST_UPDATE_REPO "deepseek-io/ghost-proxifier" CACHE STRING "GitHub owner/repo for online updates")
 
 add_subdirectory(minhook)
 add_subdirectory(core)
