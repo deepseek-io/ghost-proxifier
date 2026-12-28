@@ -26,6 +26,8 @@ public:
 
     bool Initialize();
     void Resize(int width, int height);
+    void SetVisible(bool visible);
+    void NotifyWindowPositionChanged();
     void EmitEvent(const std::string& eventName, const nlohmann::json& payload);
     void ProcessDispatchQueue();
     void NotifyDroppedFiles(const std::vector<std::wstring>& paths);
@@ -44,6 +46,7 @@ private:
     std::mutex m_queueMutex;
     std::queue<std::string> m_outboundQueue;
     bool m_ready = false;
+    bool m_visible = false;
 
     // G-06: RPC worker threads capture `this`; the destructor waits for them.
     std::mutex m_inflightMutex;

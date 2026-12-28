@@ -133,10 +133,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
     case WM_SIZE:
-        if (ctx && ctx->webview && wParam != SIZE_MINIMIZED) {
-            ctx->webview->Resize(LOWORD(lParam), HIWORD(lParam));
+        if (ctx && ctx->webview) {
+            if (wParam == SIZE_MINIMIZED) {
+                ctx->webview->SetVisible(false);
+            } else {
+                ctx->webview->Resize(LOWORD(lParam), HIWORD(lParam));
+                if (IsWindowVisible(hwnd)) {
+                    ctx->webview->SetVisible(true);
+                }
+            }
         }
         return 0;
+
+    case WM_WINDOWPOSCHANGED:
+        if (ctx && ctx->webview) {
+            const auto* wp = (const WINDOWPOS*)lParam;
+            const bool visible = (IsWindowVisible(hwnd) != FALSE) && (IsIconic(hwnd) == FALSE);
+            ctx->webview->SetVisible(visible);
+            if (visible && wp && !(wp->flags & SWP_NOMOVE)) {
+                ctx->webview->NotifyWindowPositionChanged();
+            }
+        }
+        break;
 
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lParam;

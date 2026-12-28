@@ -325,8 +325,16 @@ void WebViewHost::OnControllerCreated(HRESULT result, ICoreWebView2Controller* c
     newWinHandler->Release();
 
     RECT rc = {};
-    GetClientRect(m_hwnd, &rc);
-    Resize(rc.right - rc.left, rc.bottom - rc.top);
+    if (GetClientRect(m_hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        Resize(rc.right - rc.left, rc.bottom - rc.top);
+    }
+
+    const bool visible = (IsWindowVisible(m_hwnd) != FALSE) && (IsIconic(m_hwnd) == FALSE);
+    m_controller->put_IsVisible(visible ? TRUE : FALSE);
+    m_visible = visible;
+    if (visible) {
+        m_controller->NotifyParentWindowPositionChanged();
+    }
 
     m_ready = true;
     m_webview->Navigate(L"https://app.ghost.local/index.html");
@@ -336,6 +344,32 @@ void WebViewHost::Resize(int width, int height) {
     if (!m_controller) return;
     RECT bounds = { 0, 0, width, height };
     m_controller->put_Bounds(bounds);
+}
+
+void WebViewHost::SetVisible(bool visible) {
+    if (!m_controller) return;
+    if (visible) {
+        if (!m_visible) {
+            RECT rc = {};
+            if (GetClientRect(m_hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                Resize(rc.right - rc.left, rc.bottom - rc.top);
+            }
+            if (SUCCEEDED(m_controller->put_IsVisible(TRUE))) {
+                m_visible = true;
+            }
+            m_controller->NotifyParentWindowPositionChanged();
+        }
+    } else if (m_visible) {
+        if (SUCCEEDED(m_controller->put_IsVisible(FALSE))) {
+            m_visible = false;
+        }
+    }
+}
+
+void WebViewHost::NotifyWindowPositionChanged() {
+    if (m_controller) {
+        m_controller->NotifyParentWindowPositionChanged();
+    }
 }
 
 void WebViewHost::EnqueueJsonMessage(const std::string& utf8Json) {
